@@ -1,17 +1,16 @@
-/** Publishes committed run accounting before retiring its runtime resources. */
 import { incrementCompactionCount } from "../../../auto-reply/reply/session-updates.js";
 import { formatErrorMessage } from "../../../infra/errors.js";
 import { getAdmittedRunDelegatedAuthority } from "../../admitted-run-context.js";
 import { retireSessionMcpRuntime } from "../../agent-bundle-mcp-tools.js";
 import type { ContextEngineLogicalTurnLease } from "../../harness/context-engine-logical-turn.js";
+import { forgetPromptBuildDrainCacheForRun } from "../../plugin-turn-context.js";
 import { recordAgentCleanupFailure, runAgentCleanupStep } from "../../run-cleanup-timeout.js";
 import { log } from "../logger.js";
 import { clearProviderPromptState } from "../provider-prompt-state.js";
-import { forgetPromptBuildDrainCacheForRun } from "./attempt-prompt-helpers.js";
 import type { EmbeddedRunContextRecoveryState } from "./context-recovery-state.js";
 import type { PreparedEmbeddedRunInput } from "./execution-context.js";
 import type { CompactionAccountingFact } from "./internal-params.js";
-import type { prepareEmbeddedRunRuntime } from "./runtime-preparation.js";
+import type { prepareEmbeddedRunRuntime } from "./runtime.js";
 import type { createEmbeddedRunSessionPromptState } from "./session-prompt-state.js";
 
 type SessionPromptState = Awaited<ReturnType<typeof createEmbeddedRunSessionPromptState>>;
@@ -26,7 +25,10 @@ export async function settleEmbeddedRun(input: {
     state: Pick<EmbeddedRunContextRecoveryState, "autoCompactionCount" | "currentContextSnapshot">;
     session: Pick<
       SessionPromptState,
-      "sessionId" | "committedCompactionSuccessor" | "sessionWriterFence"
+      | "sessionId"
+      | "committedCompactionSuccessor"
+      | "committedCompactionTransitions"
+      | "sessionWriterFence"
     >;
     originalTarget: NonNullable<SessionPromptState["sessionTarget"]>;
     durable: boolean;
@@ -36,8 +38,6 @@ export async function settleEmbeddedRun(input: {
 }): Promise<void> {
   const { runInput, runtime, compaction, ownedContextEngineLease } = input;
   const params = runInput.runParams;
-  // Publish committed bookkeeping before cleanup can throw or cancellation closes the caller.
-  // A returned model/session id is never a substitute for the accepted host target.
   const committed = compaction.session.committedCompactionSuccessor;
   const originalWriter = compaction.session.sessionWriterFence;
   const target = committed?.sessionTarget ?? compaction.originalTarget;
@@ -47,8 +47,6 @@ export async function settleEmbeddedRun(input: {
       compaction.state.currentContextSnapshot ??
       (compaction.state.autoCompactionCount > 0 ? { tokens: undefined } : undefined),
   };
-  // Native runtimes can return usage without ordered context events. Carry their
-  // claimed writer without inventing a context observation that would override it.
   const fact: CompactionAccountingFact | undefined =
     compaction.durable &&
     (committed || originalWriter) &&
@@ -63,6 +61,9 @@ export async function settleEmbeddedRun(input: {
             ? { previousSessionId: committed.previousSessionId }
             : {}),
           ...(committed ? { hostCompactionCommitted: true } : {}),
+          ...(compaction.session.committedCompactionTransitions.length
+            ? { admissionTransitions: compaction.session.committedCompactionTransitions }
+            : {}),
           target: {
             agentId: target.agentId,
             sessionId: committed?.entry.sessionId ?? target.sessionId,
@@ -89,7 +90,6 @@ export async function settleEmbeddedRun(input: {
         amount: fact.count,
         tokensAfter: fact.currentContextSnapshot?.tokens,
         transcriptByteCompactionLatch: fact.hostCompactionCommitted ? null : undefined,
-        // Cancellation preserves bookkeeping, but a reused run id cannot lend a new admission.
         authorize: () =>
           compaction.authority !== undefined &&
           getAdmittedRunDelegatedAuthority(runtime.admittedRunContext) === compaction.authority,
@@ -120,8 +120,6 @@ export async function settleEmbeddedRun(input: {
             `bundle-mcp cleanup failed after run for ${sessionId}: ${formatErrorMessage(errorLocal)}`,
           );
         };
-        // This run owns its original ID and its accepted successor;
-        // its mutable session key may already belong to another run.
         for (const sessionId of new Set([params.sessionId, compaction.session.sessionId])) {
           if (sessionId) {
             await retireSessionMcpRuntime({

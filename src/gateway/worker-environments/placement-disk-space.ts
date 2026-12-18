@@ -4,6 +4,7 @@ import { formatErrorMessage } from "../../infra/errors.js";
 import { emitSessionLifecycleEvent } from "../../sessions/session-lifecycle-events.js";
 import { runTasksWithConcurrency } from "../../utils/run-with-concurrency.js";
 import { StaleWorkerBuildError } from "./admission.js";
+import { getNodeBundleTunnelDeviceId } from "./node-carrier-binding.js";
 import type {
   WorkerPlacementDiskSpaceReader,
   WorkerPlacementRunnerAvailabilityReader,
@@ -12,6 +13,7 @@ import type {
   WorkerSessionPlacementRecord,
   WorkerSessionPlacementStore,
 } from "./placement-store.js";
+import { isExactAttachedEnvironment } from "./placement-target.js";
 import type { WorkerEnvironmentService } from "./service.js";
 
 const MIB = 1024 * 1024;
@@ -19,6 +21,7 @@ const GIB = 1024 * MIB;
 const DISK_SPACE_PROBE_CONCURRENCY = 8;
 const DISK_SPACE_PROBE_TIMEOUT_MS = 30_000;
 const IDLE_DISK_SPACE_REFRESH_MS = 15 * 60_000;
+const DISK_SPACE_RETRY_MS = 60_000;
 
 const REMOTE_DISK_SPACE_PROBE_JS = String.raw`
 const fs = require("node:fs");
@@ -106,15 +109,17 @@ function parseDiskSpaceProbe(stdout: string, observedAtMs: number): SessionPlace
 
 export function createWorkerPlacementDiskSpaceMonitor(params: {
   placements: Pick<WorkerSessionPlacementStore, "prepareMaintenancePlacements">;
-  environments: Pick<WorkerEnvironmentService, "startTunnel">;
+  environments: Pick<WorkerEnvironmentService, "get" | "startTunnel">;
   runnerAvailability: Pick<WorkerPlacementRunnerAvailabilityReader, "read" | "version">;
+  hasCurrentRunner: (deviceId: string) => boolean | undefined;
   warn: (message: string) => void;
-  now?: () => number;
 }) {
   const observations = new Map<string, DiskSpaceObservation>();
   const staleBindings = new Map<string, ActivePlacement>();
-  const now = params.now ?? Date.now;
   let observationVersion = 0;
+  let dirty = true;
+  let nextSweepAtMs = 0;
+  let lastRunnerVersion = -1;
 
   const read: WorkerPlacementDiskSpaceReader["read"] = (placement) => {
     const observation = observations.get(placement.sessionId);
@@ -123,13 +128,34 @@ export function createWorkerPlacementDiskSpaceMonitor(params: {
       : undefined;
   };
 
-  const probe = async (placement: ActivePlacement): Promise<void> => {
-    // A stale worker build cannot recover until its placement binding changes.
+  const isRunnerOffline = (placement: ActivePlacement): boolean => {
+    const environment = params.environments.get(placement.environmentId);
+    if (
+      !environment ||
+      environment.environmentId !== placement.environmentId ||
+      environment.sshEndpoint
+    ) {
+      return false;
+    }
+    const device = params.runnerAvailability.read(placement, environment);
+    if (device) {
+      return device.status === "offline";
+    }
+    const deviceId = getNodeBundleTunnelDeviceId(environment);
+    return (
+      deviceId !== undefined &&
+      isExactAttachedEnvironment(environment, placement) &&
+      params.hasCurrentRunner(deviceId) === false
+    );
+  };
+
+  const probe = async (placement: ActivePlacement, signal?: AbortSignal): Promise<void> => {
+    signal?.throwIfAborted();
     const stale = staleBindings.get(placement.sessionId);
     if (stale && hasExactBinding(stale, placement)) {
       return;
     }
-    if (params.runnerAvailability.read(placement)?.status === "offline") {
+    if (isRunnerOffline(placement)) {
       return;
     }
     const runnerVersion = params.runnerAvailability.version();
@@ -139,28 +165,31 @@ export function createWorkerPlacementDiskSpaceMonitor(params: {
       hasExactBinding(previousObservation, placement) &&
       previousObservation.updatedAtMs === placement.updatedAtMs &&
       previousObservation.runnerVersion === runnerVersion &&
-      now() - previousObservation.snapshot.observedAtMs < IDLE_DISK_SPACE_REFRESH_MS
+      Date.now() - previousObservation.snapshot.observedAtMs < IDLE_DISK_SPACE_REFRESH_MS
     ) {
       return;
     }
     const tunnel = await params.environments.startTunnel({
       environmentId: placement.environmentId,
       ownerEpoch: placement.activeOwnerEpoch,
+      authorize: () => signal?.throwIfAborted(),
     });
+    signal?.throwIfAborted();
     const result = await tunnel.runWorkspaceCommand({
+      signal,
       transportRetry: "idempotent",
       argv: ["node", "-e", REMOTE_DISK_SPACE_PROBE_JS, placement.remoteWorkspaceDir],
       timeoutMs: DISK_SPACE_PROBE_TIMEOUT_MS,
     });
+    signal?.throwIfAborted();
     if (result.termination !== "exit" || result.code !== 0) {
       throw new Error("Worker disk-space check command failed");
     }
     const snapshot = parseDiskSpaceProbe(
       result.stdout,
-      Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.floor(now()))),
+      Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.floor(Date.now()))),
     );
     const candidate = { ...placement, snapshot, runnerVersion } satisfies DiskSpaceObservation;
-    // Late samples remain tagged with their original binding; read() hides them after a move.
     const previous = read(placement);
     observations.set(placement.sessionId, candidate);
     if (
@@ -180,15 +209,32 @@ export function createWorkerPlacementDiskSpaceMonitor(params: {
     }
   };
 
-  const sweep = async (): Promise<void> => {
+  const sweep = async (signal?: AbortSignal): Promise<void> => {
+    if (signal?.aborted) {
+      return;
+    }
+    if (
+      !dirty &&
+      Date.now() < nextSweepAtMs &&
+      lastRunnerVersion === params.runnerAvailability.version()
+    ) {
+      return;
+    }
+    dirty = false;
+    lastRunnerVersion = params.runnerAvailability.version();
+    nextSweepAtMs = Date.now() + DISK_SPACE_RETRY_MS;
     const inventory = await params.placements.prepareMaintenancePlacements();
     let active: ActivePlacement[];
     try {
-      active = inventory.placements.filter(
+      active = [...inventory.placements].filter(
         (placement): placement is ActivePlacement => placement.state === "active",
       );
     } finally {
       inventory.release();
+    }
+    if (signal?.aborted) {
+      dirty = true;
+      return;
     }
     const activeBySession = new Map(active.map((placement) => [placement.sessionId, placement]));
     for (const [sessionId, observation] of observations) {
@@ -202,11 +248,15 @@ export function createWorkerPlacementDiskSpaceMonitor(params: {
         staleBindings.delete(sessionId);
       }
     }
-    const tasks = active.map((placement) => () => probe(placement));
+    const tasks = active.map((placement) => () => probe(placement, signal));
     await runTasksWithConcurrency({
       tasks,
       limit: DISK_SPACE_PROBE_CONCURRENCY,
       onTaskError: (error, index) => {
+        if (signal?.aborted && error === signal.reason) {
+          dirty = true;
+          return;
+        }
         const placement = active[index];
         if (placement && error instanceof StaleWorkerBuildError) {
           staleBindings.set(placement.sessionId, { ...placement });
@@ -216,7 +266,34 @@ export function createWorkerPlacementDiskSpaceMonitor(params: {
         );
       },
     });
+    nextSweepAtMs = Math.min(
+      Infinity,
+      ...active.map((placement) => {
+        const stale = staleBindings.get(placement.sessionId);
+        if ((stale && hasExactBinding(stale, placement)) || isRunnerOffline(placement)) {
+          return Infinity;
+        }
+        const observation = observations.get(placement.sessionId);
+        return observation && hasExactBinding(observation, placement)
+          ? Math.max(
+              Date.now() + DISK_SPACE_RETRY_MS,
+              observation.snapshot.observedAtMs + IDLE_DISK_SPACE_REFRESH_MS,
+            )
+          : Date.now() + DISK_SPACE_RETRY_MS;
+      }),
+    );
   };
 
-  return { read, sweep, version: () => observationVersion };
+  return {
+    read,
+    sweep,
+    invalidate() {
+      dirty = true;
+    },
+    nextSweepAtMs: () =>
+      dirty || lastRunnerVersion !== params.runnerAvailability.version()
+        ? Date.now() + DISK_SPACE_RETRY_MS
+        : nextSweepAtMs,
+    version: () => observationVersion,
+  };
 }

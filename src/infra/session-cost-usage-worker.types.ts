@@ -1,24 +1,30 @@
 import type { ModelCostConfig } from "@openclaw/llm-core";
-import type { SqliteSessionFileMarker } from "../config/sessions/legacy-sqlite-marker.js";
-import type { SessionTranscriptStats } from "../config/sessions/session-accessor.sqlite-contract.js";
-import type { MemoryTranscriptProjectionFrame } from "../config/sessions/session-transcript-reconcile-memory.js";
-import type {
-  UsageOverviewOptions,
-  UsageOverviewSession,
-  UsageOverviewSlice,
-} from "../shared/usage-types.js";
+import type { UserTurnTranscriptAdmissionReceipt } from "../sessions/user-turn-transcript.types.js";
 import type { OpenClawStateWorkerErrorPayload } from "../state/openclaw-state-worker-error.js";
+import type { SessionCostUsageRollupRow } from "./session-cost-usage-cache.kernel.js";
+import type { UsageTimeFilter } from "./session-cost-usage-details.js";
 import type {
-  SessionCostUsageRollupByteRow,
-  SessionCostUsageRollupRow,
-} from "./session-cost-usage-cache.kernel.js";
+  UsageLatencyOperation,
+  UsageLatencyResult,
+} from "./session-cost-usage-latency.worker.js";
+import type { UsageOverviewBatch } from "./session-cost-usage-overview-batch.js";
+import type {
+  UsageOverviewSqlOperation,
+  UsageOverviewSqlResult,
+} from "./session-cost-usage-overview-sql.worker.js";
+import type { SessionUsageRowsWrite } from "./session-cost-usage-partitions.worker.js";
+import type { UsageCostQuarterBackfillRow } from "./session-cost-usage-quarters.worker.js";
+import type { SessionUsageRows } from "./session-cost-usage-rows.js";
 import type {
   CostUsageSummary,
   SessionCostSummary,
+  SessionLogEntry,
+  SessionUsageTimeSeries,
   UsageCacheStatus,
   UsageCostTranscriptFile,
   UsageDailyBucket,
 } from "./session-cost-usage.types.js";
+import type { DatabaseFileIdentity } from "./sqlite-worker-identity.js";
 import type { WorkerTaskOptions } from "./worker-task-pool.types.js";
 
 export type SessionCostUsageWorkerOptions = Pick<
@@ -32,7 +38,6 @@ export type SessionCostUsageWorkerScope = {
     input: UsageCostWorkerInput,
     options: SessionCostUsageWorkerOptions,
   ) => Promise<UsageCostWorkerResult>;
-  /** Register before acquisition can wait; a failed cleanup stays owned for close retry. */
   retainCleanup: (close: () => Promise<void>) => () => void;
 };
 
@@ -51,43 +56,71 @@ type UsageCostWorkerRange = {
   dayBucket: UsageDailyBucket;
 };
 
+export type UsageCostWorkerSession = {
+  sessionId?: string;
+  sessionFile: string;
+};
+
+export type UsageCostOverviewInstance = UsageCostWorkerSession | [store: number, sessionId: string];
+
+export type UsageDetailOperation = {
+  sessionId?: string;
+  sessionFile: string;
+  admission?: UserTurnTranscriptAdmissionReceipt;
+  expectedIdentity?: DatabaseFileIdentity;
+} & (
+  | { kind: "logs"; limit: number }
+  | { kind: "timeseries"; maxPoints: number; filter?: UsageTimeFilter }
+);
+
 export type UsageCostWorkerOperation =
-  | { kind: "inventory"; minMtimeMs?: number; sessionFiles?: string[] }
+  | {
+      kind: "inventory";
+      minMtimeMs?: number;
+    }
   | ({ kind: "summary"; pricingFingerprint: string } & UsageCostWorkerRange)
   | {
       kind: "sessions";
-      projection?: "overview";
-      overview?: {
-        sessions: UsageOverviewSession[];
-        options: UsageOverviewOptions;
-        compact?: boolean;
-      };
       pricingFingerprint: string;
-      sessions: Array<{ sessionId?: string; sessionFile: string }>;
+      sessions: Array<{
+        sessionId?: string;
+        sessionFile: string;
+      }>;
       startMs?: number;
       endMs?: number;
       includeUntimestamped?: boolean;
+      reportBudgetBytes?: number;
       dayBucket: UsageDailyBucket;
     }
+  | ({
+      kind: "overview";
+      pricingFingerprint: string;
+      families: Array<UsageCostOverviewInstance[]>;
+      stores: Array<{ agentId: string; storePath: string }>;
+      includeUntimestamped?: boolean;
+    } & UsageCostWorkerRange)
+  | UsageOverviewSqlOperation
+  | UsageLatencyOperation
+  | UsageDetailOperation
   | {
       kind: "refresh";
       pricingFingerprint: string;
+      background?: true;
       maxFiles?: number;
       sessionsDir?: string;
       sessionFiles?: string[];
       startMs?: number;
       rebuildRows?: SessionCostUsageRollupRow[];
+      forkRecount?: string[];
     };
 
 export type UsageCostWorkerInput = {
   kind: "usage-cost";
   location: UsageCostWorkerLocation;
   databases: UsageCostWorkerDatabase[];
-  /** Archive metadata discovery shares the roster captured before database custody. */
+  stores: Array<{ agentId: string; storePath: string; database: UsageCostWorkerDatabase }>;
   archiveStorePaths: string[];
   operation: UsageCostWorkerOperation;
-  /** Captured transcript selection; supplied actor work never discovers disk artifacts. */
-  transcriptFiles?: string[];
 };
 
 export type UsageCostPendingFile = { sessionFile: string; rollupId: string };
@@ -97,41 +130,48 @@ export type UsageCostWorkerResult =
       kind: "inventory";
       files: Array<Pick<UsageCostTranscriptFile, "kind" | "sourcePath" | "sessionId" | "mtimeMs">>;
     }
-  | { kind: "summary"; summary: CostUsageSummary; invalidRows: SessionCostUsageRollupRow[] }
+  | UsageOverviewSqlResult
+  | UsageLatencyResult
+  | { kind: "logs"; logs: SessionLogEntry[] }
+  | { kind: "timeseries"; timeseries: SessionUsageTimeSeries }
+  | {
+      kind: "summary";
+      summary: CostUsageSummary;
+      staleSessionFiles: string[];
+      invalidRows: SessionCostUsageRollupRow[];
+    }
   | {
       kind: "sessions";
       summaries: Array<SessionCostSummary | null>;
       cacheStatus: UsageCacheStatus;
       staleSessionFiles: string[];
       invalidRows: SessionCostUsageRollupRow[];
+      remainingReportBytes?: number;
     }
   | {
       kind: "overview";
-      result: UsageOverviewSlice;
+      batch: UsageOverviewBatch;
+      computing: boolean[];
+      summarizing: number;
       cacheStatus: UsageCacheStatus;
       staleSessionFiles: string[];
       invalidRows: SessionCostUsageRollupRow[];
     }
-  | { kind: "refresh"; changed: boolean; remainingFiles?: UsageCostPendingFile[] };
+  | {
+      kind: "refresh";
+      changed: boolean;
+      remainingFiles?: UsageCostPendingFile[];
+      missingTranscripts?: string[];
+      disappearedDuringScan?: string[];
+      forkRecount?: string[];
+      unreadableFiles?: Array<{ sessionFile: string; message: string }>;
+    };
 
 export type UsageCostWorkerFailure = {
   message: string;
   error?: OpenClawStateWorkerErrorPayload;
-  hostOrigin?: number;
-  hostFailureOnly?: boolean;
 };
 
-export class UsageCostHostEffectError extends Error {
-  constructor(
-    readonly origin: number,
-    message: string,
-  ) {
-    super(message);
-    this.name = "UsageCostHostEffectError";
-  }
-}
-
-/** Retain the domain failure while the pool proves native retirement. */
 export class UsageCostWorkerReplyError extends Error {
   constructor(readonly failure: UsageCostWorkerFailure) {
     super(failure.message);
@@ -145,55 +185,39 @@ export type UsageCostWorkerReply =
 
 type UsageCostPreparedRollup = {
   key: string;
+  sourcePath?: string;
   value: Uint8Array;
   blob: Uint8Array;
   updatedAt: number;
   partitions?: import("./session-cost-usage-partitions.js").UsageCostPartition[];
   removedDates?: string[];
   replacePartitions?: boolean;
+  usage?: { pricingFingerprint: string; facts: string; untimestamped: SessionUsageRows };
+  recount?: true;
 };
 
 type UsageCostPruneRow = {
   key: string;
-  value: Uint8Array;
+  value: Uint8Array<ArrayBuffer>;
   updatedAt: number;
 };
 
 export type UsageCostWorkerHostEffects = {
-  "refresh-session": { input: { sessionFile: string }; output: void };
+  "refresh-session": { input: { sessionFile: string; sourcePath?: string }; output: void };
   pricing: {
     input: Array<{ provider?: string; model?: string }>;
     output: Array<ModelCostConfig | undefined>;
   };
-  restore: { input: SqliteSessionFileMarker; output: void };
-  "memory-stats": {
-    input: SqliteSessionFileMarker[];
-    output: Array<SessionTranscriptStats | undefined>;
-  };
-  "memory-instances": {
-    input: { agentId: string; storePath: string };
-    output: Array<{ agentId: string; sessionId: string; updatedAtMs: number }>;
-  };
-  "memory-cache": {
-    input: { filePaths?: readonly string[] };
-    output: SessionCostUsageRollupByteRow[];
-  };
-  "memory-cache-body": {
-    input: SessionCostUsageRollupRow;
-    output: { blob: Uint8Array | null } | undefined;
-  };
-  "memory-transcript": {
+  "prune-rows": { input: UsageCostPruneRow[]; output: void };
+  write: { input: UsageCostPreparedRollup[]; output: boolean };
+  "write-quarters": {
     input: {
-      marker: SqliteSessionFileMarker;
-      afterSeq: number;
-      throughSeq: number;
-      readId: number;
+      quarters: UsageCostQuarterBackfillRow[];
+      usage: SessionUsageRowsWrite[];
+      forkRecountCompletedAt?: number;
     };
-    output: MemoryTranscriptProjectionFrame;
+    output: boolean;
   };
-  "prune-row": { input: UsageCostPruneRow; output: void };
-  prune: { input: Record<string, never>; output: void };
-  write: { input: UsageCostPreparedRollup; output: boolean };
 };
 
 export type UsageCostWorkerHostRequest = {
@@ -202,7 +226,3 @@ export type UsageCostWorkerHostRequest = {
     input: UsageCostWorkerHostEffects[Kind]["input"];
   };
 }[keyof UsageCostWorkerHostEffects];
-
-export type UsageCostWorkerHostReply =
-  | { ok: true; value: UsageCostWorkerHostEffects[keyof UsageCostWorkerHostEffects]["output"] }
-  | { ok: false; origin: number; message: string };

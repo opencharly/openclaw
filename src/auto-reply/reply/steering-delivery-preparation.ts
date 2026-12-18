@@ -1,30 +1,23 @@
-import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import {
   isToolAuthorityReadCaptureActive,
   recordPreparedToolAuthorityRead,
   type PreparedToolAuthorityRead,
 } from "../../agents/harness/host-private-capabilities.js";
-import { resolveRestartRecoverySteeringBlockReason } from "../../config/sessions/restart-recovery-receipt.js";
 import { retainPreparedSessionEntryPredicate } from "../../config/sessions/session-accessor.sqlite-entry-cache-publication-state.js";
-import { readIncognitoSessionSteeringEntry } from "../../config/sessions/session-accessor.sqlite-incognito-sharing.js";
 import { resolveSqliteSessionKey } from "../../config/sessions/session-accessor.sqlite-scope-helpers.js";
-import { getSessionActorStorageBinding } from "../../config/sessions/session-actor-storage-binding.js";
-import {
-  captureSessionEntryReadScope,
-  isNativeSessionEntryRead,
-} from "../../config/sessions/session-entry-read-request.js";
+import { captureSessionActorStorageOwner } from "../../config/sessions/session-actor-storage-binding.js";
+import { captureSessionEntryReadScope } from "../../config/sessions/session-entry-read-request.js";
 import { withSessionEntriesFromStoresInWorker } from "../../config/sessions/session-entry-read-runtime.js";
-import { captureIncognitoSessionBinding } from "../../config/sessions/session-incognito-binding.js";
 import {
   collectSessionEntryLookupKeys,
   resolveSessionEntryCandidates,
 } from "../../config/sessions/store-entry.js";
 import type { SessionEntry } from "../../config/sessions/types.js";
-import { isIncognitoSessionKey } from "../../routing/session-key.js";
-import { getOpenIncognitoAgentDatabase } from "../../state/openclaw-agent-db-lifecycle.js";
 import { registerOpenClawAgentDatabaseAsyncResource } from "../../state/openclaw-agent-db-resources.js";
-import { resolveIncognitoOpenClawAgentSqlitePath } from "../../state/openclaw-agent-db.paths.js";
-import { MessageInjectionTargetUnavailableError } from "./message-injection-authority.js";
+import {
+  MessageInjectionPolicyMismatchError,
+  MessageInjectionTargetUnavailableError,
+} from "./message-injection-authority.js";
 
 function prepareCurrentSteeringRead(assertCurrent: () => void) {
   return {
@@ -43,77 +36,63 @@ function prepareCurrentSteeringRead(assertCurrent: () => void) {
   };
 }
 
-/** Carry terminal-delivery eligibility into the target's final prepared admission. */
 export function prepareSteeringDelivery(params: {
   agentId: string;
   sessionKey?: string;
   storePath?: string;
-  sessionId?: string;
-  sourceTurnId?: string;
   entry?: SessionEntry;
   assertCurrent: () => void;
+  retryQueued?: true;
 }) {
-  const fallbackEntry = params.entry ? structuredClone(params.entry) : undefined;
-  const assertEntry = (
-    current: Parameters<typeof resolveRestartRecoverySteeringBlockReason>[0],
-  ) => {
+  let admission:
+    | {
+        matchesExecutionSettings: (entry: SessionEntry | undefined, agentId: string) => boolean;
+      }
+    | undefined;
+  const bindAdmission = (value: NonNullable<typeof admission>) => {
+    admission = value;
+  };
+  const matchesExecutionSettings = (entry: SessionEntry | undefined) =>
+    admission?.matchesExecutionSettings(entry, params.agentId) ?? true;
+  const fallbackEntry = params.entry;
+  const assertEntry = (current: SessionEntry | undefined) => {
     params.assertCurrent();
     const entry = current ?? fallbackEntry;
-    const reason = resolveRestartRecoverySteeringBlockReason(
-      entry,
-      params.sessionId ?? entry?.sessionId ?? "",
-      params.sourceTurnId ??
-        normalizeOptionalString(entry?.restartRecoveryDeliverySourceRunId) ??
-        "",
-    );
-    if (reason) {
-      throw new MessageInjectionTargetUnavailableError(
-        `Terminal source-reply delivery is closed (${reason})`,
+    if (!matchesExecutionSettings(entry)) {
+      throw new MessageInjectionPolicyMismatchError(
+        "execution-settings-changed",
+        "Execution settings changed during steering preparation",
       );
     }
   };
   if (!params.sessionKey || !params.storePath) {
-    return prepareCurrentSteeringRead(() => assertEntry(fallbackEntry));
+    return {
+      ...prepareCurrentSteeringRead(() => assertEntry(fallbackEntry)),
+      bindAdmission,
+    };
   }
-  const { scope, agentId } = captureSessionEntryReadScope({
+  const memory = captureSessionActorStorageOwner(params, { assertCurrent() {}, authorize() {} });
+  if (memory) {
+    const sessionKey = params.sessionKey;
+    return {
+      ...prepareCurrentSteeringRead(() => {
+        const current =
+          memory.binding?.actor.target.sessionKey === sessionKey
+            ? memory.binding.actor.snapshot(memory.authority)
+            : memory.owner?.readSession(sessionKey, memory.authority);
+        if (!current?.entry) {
+          throw new MessageInjectionTargetUnavailableError("Steering target session was closed");
+        }
+        assertEntry(current.entry);
+      }),
+      bindAdmission,
+    };
+  }
+  const { scope } = captureSessionEntryReadScope({
     agentId: params.agentId,
     sessionKey: params.sessionKey,
     storePath: params.storePath,
   });
-  const memory = getSessionActorStorageBinding(scope);
-  if (memory) {
-    return prepareCurrentSteeringRead(() => {
-      assertEntry(memory.actor.snapshot(memory.authority)?.entry);
-    });
-  }
-  const binding = captureIncognitoSessionBinding(scope);
-  if (binding) {
-    const claim = binding.actor.sessions.captureCurrent(scope.sessionKey);
-    const assertActorCurrent = () => {
-      params.assertCurrent();
-      binding.admissionSignal?.throwIfAborted();
-      binding.actor.assertReadable();
-      claim.assertCurrent();
-      assertEntry(binding.actor.sessions.readSteering(scope.sessionKey));
-    };
-    return prepareCurrentSteeringRead(assertActorCurrent);
-  }
-  if (isNativeSessionEntryRead(scope, agentId)) {
-    const storePath = isIncognitoSessionKey(scope.sessionKey)
-      ? resolveIncognitoOpenClawAgentSqlitePath({ agentId: params.agentId, env: scope.env })
-      : scope.storePath!;
-    const owner = getOpenIncognitoAgentDatabase(params.agentId, storePath);
-    const assertNativeCurrent = () => {
-      params.assertCurrent();
-      if (getOpenIncognitoAgentDatabase(params.agentId, storePath) !== owner) {
-        throw new Error("Steering delivery incognito owner changed");
-      }
-      assertEntry(
-        owner ? readIncognitoSessionSteeringEntry(owner.db, scope.sessionKey) : undefined,
-      );
-    };
-    return prepareCurrentSteeringRead(assertNativeCurrent);
-  }
   const sessionKey = resolveSqliteSessionKey(scope.sessionKey, params.agentId);
   let active = true;
   let retained: ReturnType<typeof retainPreparedSessionEntryPredicate> | undefined;
@@ -130,11 +109,12 @@ export function prepareSteeringDelivery(params: {
   const assertCurrent = () => {
     params.assertCurrent();
     if (!active || !retained?.isCurrent()) {
-      throw new MessageInjectionTargetUnavailableError("Terminal delivery eligibility changed");
+      throw new MessageInjectionTargetUnavailableError("Steering target changed");
     }
   };
   const prepare = async () => {
     params.assertCurrent();
+    let consumeStarted = false;
     await withSessionEntriesFromStoresInWorker(
       [
         {
@@ -147,6 +127,7 @@ export function prepareSteeringDelivery(params: {
         },
       ],
       ([read]) => {
+        consumeStarted = true;
         params.assertCurrent();
         if (!active || !read) {
           throw new MessageInjectionTargetUnavailableError("Steering preparation was released");
@@ -162,6 +143,7 @@ export function prepareSteeringDelivery(params: {
         if (!identity) {
           throw new MessageInjectionTargetUnavailableError(
             "Steering session source is unavailable",
+            params.retryQueued ? "availability_check_failed" : undefined,
           );
         }
         retained = retainPreparedSessionEntryPredicate({
@@ -169,15 +151,9 @@ export function prepareSteeringDelivery(params: {
           sessionKey: selected?.sessionKey ?? sessionKey,
           entry: selected?.entry,
           matches: (before, after) =>
+            matchesExecutionSettings(after) &&
             before?.sessionId === after?.sessionId &&
-            before?.lifecycleRevision === after?.lifecycleRevision &&
-            !resolveRestartRecoverySteeringBlockReason(
-              after ?? fallbackEntry,
-              params.sessionId ?? after?.sessionId ?? "",
-              params.sourceTurnId ??
-                normalizeOptionalString(after?.restartRecoveryDeliverySourceRunId) ??
-                "",
-            ),
+            before?.lifecycleRevision === after?.lifecycleRevision,
         });
         unregister = registerOpenClawAgentDatabaseAsyncResource({
           agentId: read.database.agentId,
@@ -187,7 +163,13 @@ export function prepareSteeringDelivery(params: {
         });
       },
       { ordered: true },
-    );
+    ).catch((error: unknown) => {
+      if (!params.retryQueued || consumeStarted) {
+        throw error;
+      }
+      params.assertCurrent();
+      throw new MessageInjectionTargetUnavailableError(String(error), "availability_check_failed");
+    });
     assertCurrent();
   };
   const descriptor: PreparedToolAuthorityRead = {
@@ -196,6 +178,7 @@ export function prepareSteeringDelivery(params: {
     assertLegacyCurrent: assertCurrent,
   };
   return {
+    bindAdmission,
     assertCurrent,
     release,
     prepareCurrent: async () => {

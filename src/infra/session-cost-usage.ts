@@ -1,9 +1,11 @@
-// Stable public surface for session cost and usage collection and reporting.
 export {
   loadCostUsageSummary,
   loadCostUsageSummaryFromCache,
   loadSessionCostSummariesFromCache,
-  loadSessionCostOverviewFromCache,
+  loadSessionUsageOverviewFromCache,
+  loadUsageLatencyFromCache,
+  loadUsageOverviewSqlFromCache,
+  type UsageOverviewSqlLoad,
 } from "./session-cost-usage-cache-runtime.js";
 export {
   resolveUsageSessionSource,

@@ -1,9 +1,17 @@
-import { readSessionEntryReadOnlyInWorker } from "../../config/sessions/session-entry-read-runtime.js";
-import { captureIncognitoSessionSource } from "../../config/sessions/session-incognito-binding.js";
+import { resolveSessionKeyBySessionIdAsync } from "../../config/sessions/session-accessor.transcript-target.js";
+import {
+  captureSessionActorStorageOwner,
+  readCapturedSessionActorEntry,
+} from "../../config/sessions/session-actor-storage-binding.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { resolveGatewaySessionStoreTargetInWorker } from "../../gateway/session-utils-store-worker.js";
 import type { GatewaySessionStoreTargetWithStore } from "../../gateway/session-utils-store.types.js";
 import { isIncognitoSessionKey, resolveAgentIdFromSessionKey } from "../../routing/session-key.js";
+import {
+  isCronSessionKey,
+  isCronRunSessionKey,
+  parseCronRunScopeSuffix,
+} from "../../sessions/session-key-utils.js";
 import { withSubagentSessionSource } from "../subagents/spawn/subagent-session-source.js";
 import type { SessionsSendToolOptions } from "./sessions-send-tool.types.js";
 
@@ -22,7 +30,22 @@ export function withSessionsSendRequesterSource<T>(
     : consume();
 }
 
-/** Target lookup stays native; an explicitly selected requester uses its retained actor. */
+export async function resolveCronTranscriptKey(
+  target: GatewaySessionStoreTargetWithStore,
+  requesterSessionKey: string | undefined,
+) {
+  const { agentId, canonicalKey, storePath } = target;
+  const sessionId = target.store[canonicalKey]?.sessionId;
+  if (!sessionId || !isCronSessionKey(canonicalKey) || isCronRunSessionKey(canonicalKey)) {
+    return undefined;
+  }
+  const ownerKey = await resolveSessionKeyBySessionIdAsync({ agentId, storePath, sessionId });
+  const { baseSessionKey, runId } = parseCronRunScopeSuffix(ownerKey);
+  return runId && baseSessionKey === canonicalKey && ownerKey !== requesterSessionKey
+    ? ownerKey
+    : undefined;
+}
+
 export function createSessionsSendSessionReaders(cfg: OpenClawConfig) {
   const readTarget = (key: string, agentId: string) =>
     resolveGatewaySessionStoreTargetInWorker({
@@ -37,11 +60,14 @@ export function createSessionsSendSessionReaders(cfg: OpenClawConfig) {
       sessionKey: string,
       agentId: string,
     ): Promise<GatewaySessionStoreTargetWithStore | undefined> => {
-      const source = captureIncognitoSessionSource({ agentId, sessionKey });
+      const source = captureSessionActorStorageOwner(
+        { agentId, sessionKey },
+        { assertCurrent() {}, authorize() {} },
+      );
       if (!source) {
         return readTarget(sessionKey, agentId);
       }
-      const entry = await readSessionEntryReadOnlyInWorker({ agentId, sessionKey });
+      const entry = readCapturedSessionActorEntry(source, sessionKey);
       if (!entry) {
         return undefined;
       }
@@ -49,7 +75,7 @@ export function createSessionsSendSessionReaders(cfg: OpenClawConfig) {
         agentId,
         canonicalKey: sessionKey,
         storeKeys: [sessionKey],
-        storePath: "kind" in source ? source.path : source.actor.path,
+        storePath: source.path,
         store: { [sessionKey]: entry },
       };
     },

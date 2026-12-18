@@ -4,12 +4,14 @@ import {
 } from "@openclaw/normalization-core/cjk-chars";
 import { asNonNegativeFiniteNumber } from "@openclaw/normalization-core/number-coercion";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { isTranscriptArtifactProvider } from "../../packages/agent-core/src/harness/session/transcript-model.js";
 import {
   deriveSessionTotalTokens,
   hasNonzeroUsage,
   normalizeUsage,
   type ContextUsage,
   type UsageLike,
+  unmeasuredCacheInput,
 } from "../agents/usage.js";
 
 export type SessionTranscriptUsageSnapshot = {
@@ -19,6 +21,7 @@ export type SessionTranscriptUsageSnapshot = {
   outputTokens?: number;
   cacheRead?: number;
   cacheWrite?: number;
+  cacheUnmeasuredInput?: number;
   contextUsage?: ContextUsage;
   usageReport?: UsageLike["usageReport"];
   totalTokens?: number;
@@ -44,10 +47,13 @@ function extractTranscriptUsageSnapshot(
     : undefined;
   const usage = normalizeUsage(usageRaw);
   const normalizedUsage = usage ?? {};
+  const gap = unmeasuredCacheInput(normalizedUsage);
   const api =
     source === "artifact" && typeof record.api === "string" ? record.api.trim() : record.api;
   const legacyCliUsage = api === "cli" && usageRaw && usageRaw.contextUsage === undefined;
-  const totalTokens = legacyCliUsage ? undefined : deriveSessionTotalTokens({ usage });
+  const totalTokens = legacyCliUsage
+    ? undefined
+    : deriveSessionTotalTokens({ lastCallUsage: usage });
   const modelProvider = typeof record.provider === "string" ? record.provider.trim() : undefined;
   const model = typeof record.model === "string" ? record.model.trim() : undefined;
   const costUsd =
@@ -64,17 +70,17 @@ function extractTranscriptUsageSnapshot(
     (typeof costUsd === "number" &&
       Number.isFinite(costUsd) &&
       (source === "artifact" || costUsd > 0));
-  const isDeliveryMirror = modelProvider === "openclaw" && model === "delivery-mirror";
+  const isTranscriptArtifact = isTranscriptArtifactProvider(modelProvider);
   if (!hasMeaningfulUsage && !modelProvider && !model) {
     return null;
   }
-  if (isDeliveryMirror && !hasMeaningfulUsage) {
+  if (isTranscriptArtifact && !hasMeaningfulUsage) {
     return null;
   }
   return {
     ...(usage?.usageReport ? { usageReport: usage.usageReport } : {}),
-    ...(!isDeliveryMirror && modelProvider ? { modelProvider } : {}),
-    ...(!isDeliveryMirror && model ? { model } : {}),
+    ...(!isTranscriptArtifact && modelProvider ? { modelProvider } : {}),
+    ...(!isTranscriptArtifact && model ? { model } : {}),
     ...(typeof normalizedUsage.input === "number" ? { inputTokens: normalizedUsage.input } : {}),
     ...(typeof normalizedUsage.output === "number" ? { outputTokens: normalizedUsage.output } : {}),
     ...(typeof normalizedUsage.cacheRead === "number"
@@ -83,6 +89,7 @@ function extractTranscriptUsageSnapshot(
     ...(typeof normalizedUsage.cacheWrite === "number"
       ? { cacheWrite: normalizedUsage.cacheWrite }
       : {}),
+    ...(gap ? { cacheUnmeasuredInput: gap } : {}),
     ...(legacyCliUsage
       ? { contextUsage: { state: "unavailable" } as const }
       : normalizedUsage.contextUsage
@@ -131,6 +138,7 @@ export function createSessionTranscriptUsageAccumulator(source: TranscriptUsageS
     "outputTokens",
     "cacheRead",
     "cacheWrite",
+    "cacheUnmeasuredInput",
     "costUsd",
   ] as const;
   const totals: Pick<SessionTranscriptUsageSnapshot, (typeof summedFields)[number]> = {};
@@ -176,8 +184,6 @@ export function createSessionTranscriptUsageAccumulator(source: TranscriptUsageS
       delete aggregate.contextUsage;
     }
     if (snapshot.contextUsage?.state === "unavailable") {
-      // Match JSONL aggregation: the marker clears older context until a later
-      // per-call snapshot replaces it during this forward scan.
       delete aggregate.totalTokens;
       delete aggregate.totalTokensFresh;
     } else if (typeof snapshot.totalTokens === "number") {

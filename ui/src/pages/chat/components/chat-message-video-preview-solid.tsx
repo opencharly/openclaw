@@ -1,17 +1,21 @@
 import type { JSX } from "@solidjs/web";
-import { Show, createEffect, createSignal, onCleanup, untrack, useContext } from "solid-js";
+import { Show, createSignal, onSettled, useContext } from "solid-js";
 import { Icon } from "../../../components/solid/icon.tsx";
+import { registerChatMediaEnglish } from "../../../i18n/locales/en-chat-media.ts";
 import { requestVideoPoster } from "../../../lib/media/video-poster.ts";
-import { t } from "../../../lib/reactive/i18n.ts";
-import { SolidContentPresentation } from "../../../lit/solid-content.tsx";
+import { t, registerEnglishCatalog } from "../../../lib/reactive/i18n.ts";
+import { ContentPresentation } from "../../../lib/solid/presentation.ts";
+import { attachmentContextCopyRef } from "./chat-attachment-context-copy.ts";
 import { observeChatAttachmentViewport } from "./chat-attachment-viewport.ts";
 
-export type VideoPreviewProps = {
+registerEnglishCatalog(registerChatMediaEnglish);
+
+type VideoPreviewProps = {
   key: string;
   src: string;
+  native: boolean;
   label: string;
   onOpen: () => void;
-  fallback: JSX.Element;
 };
 
 export function MessageVideoPreview(props: VideoPreviewProps): JSX.Element {
@@ -23,118 +27,130 @@ export function MessageVideoPreview(props: VideoPreviewProps): JSX.Element {
 }
 
 function VideoPreviewContent(props: VideoPreviewProps): JSX.Element {
-  const presented = useContext(SolidContentPresentation);
-  const [posterUrl, setPosterUrl] = createSignal<string>();
-  const [failed, setFailed] = createSignal(false);
-  let controller: AbortController | undefined;
-  let currentPoster: string | undefined;
-  let visible = false;
-  let disposed = false;
-  let element!: HTMLDivElement;
-  const release = () => {
-    controller?.abort();
-    controller = undefined;
-    if (currentPoster) {
-      URL.revokeObjectURL(currentPoster);
-    }
-    currentPoster = undefined;
-  };
-  const requestPoster = () => {
-    if (disposed || !presented() || !visible || controller || failed()) {
-      return;
-    }
-    const request = new AbortController();
-    controller = request;
-    void requestVideoPoster({
-      key: props.key,
-      src: props.src,
-      width: 400,
-      height: 225,
-      signal: request.signal,
-    }).then((blob) => {
-      if (
-        disposed ||
-        !presented() ||
-        request !== controller ||
-        request.signal.aborted ||
-        !visible
-      ) {
+  const presented = useContext(ContentPresentation);
+  const [posterFailed, setPosterFailed] = createSignal(false);
+  const withoutPoster = () => !props.native || posterFailed();
+  const copySource = () => ({ name: props.label, href: props.src });
+  const downloadLabel = () => t("chat.mediaPlayer.download", { filename: props.label });
+  let button!: HTMLButtonElement;
+  function VideoPoster(childProps: {
+    getTarget: () => HTMLElement;
+    onFailed: () => void;
+  }): JSX.Element {
+    const [posterUrl, setPosterUrl] = createSignal<string>();
+    let active = true;
+    let controller: AbortController | undefined;
+    let currentPoster: string | undefined;
+    const release = () => {
+      controller?.abort();
+      controller = undefined;
+      if (currentPoster) {
+        URL.revokeObjectURL(currentPoster);
+      }
+      currentPoster = undefined;
+    };
+    const requestPoster = () => {
+      if (!active || controller) {
         return;
       }
-      if (blob) {
-        currentPoster = URL.createObjectURL(blob);
-        setPosterUrl(currentPoster);
-      } else {
-        setFailed(true);
-      }
-    });
-  };
-  createEffect(presented, (active) => {
-    setPosterUrl(undefined);
-    if (!active) {
-      return undefined;
-    }
-    // Observer setup can admit synchronously; only presentation drives this effect.
-    const stopObserving = untrack(() =>
-      observeChatAttachmentViewport(
-        element,
-        () => {
-          visible = true;
-          requestPoster();
-        },
-        () => {
-          visible = false;
-          release();
-          setPosterUrl(undefined);
-        },
-      ),
-    );
-    return () => {
-      stopObserving();
-      visible = false;
-      release();
+      const request = new AbortController();
+      controller = request;
+      void requestVideoPoster({
+        key: props.key,
+        src: props.src,
+        width: 400,
+        height: 225,
+        signal: request.signal,
+      }).then((blob) => {
+        if (request.signal.aborted) {
+          return;
+        }
+        if (blob) {
+          currentPoster = URL.createObjectURL(blob);
+          setPosterUrl(currentPoster);
+        } else {
+          childProps.onFailed();
+        }
+      });
     };
-  });
-  onCleanup(() => {
-    disposed = true;
-  });
+    onSettled(() => {
+      const stopObserving = observeChatAttachmentViewport(
+        childProps.getTarget(),
+        requestPoster,
+        () => {
+          if (active) {
+            release();
+            setPosterUrl(undefined);
+          }
+        },
+      );
+      return () => {
+        active = false;
+        stopObserving();
+        release();
+      };
+    });
+    return (
+      <Show
+        when={posterUrl()}
+        fallback={<span class="chat-message-image chat-video-preview__placeholder" />}
+      >
+        {(url) => (
+          <img
+            class="chat-message-image"
+            src={url()}
+            alt={props.label}
+            onError={() => {
+              release();
+              childProps.onFailed();
+            }}
+          />
+        )}
+      </Show>
+    );
+  }
+
   return (
     <div
-      class="chat-video-preview__content"
-      ref={(value) => {
-        element = value;
-      }}
+      ref={attachmentContextCopyRef(copySource)}
+      class="chat-video-preview__content chat-video-preview__content--poster"
     >
-      <Show when={!failed()} fallback={props.fallback}>
-        <button
-          type="button"
-          class="chat-message-image-button"
-          aria-label={`${t("chat.attachments.open")}: ${props.label}`}
-          onClick={() => props.onOpen()}
+      <button
+        ref={(element) => {
+          button = element;
+        }}
+        type="button"
+        class="chat-message-image-button"
+        aria-label={`${t("chat.mediaPlayer.play")}: ${props.label}`}
+        onClick={() => props.onOpen()}
+      >
+        <Show
+          when={presented() && !withoutPoster()}
+          fallback={<span class="chat-message-image chat-video-preview__placeholder" />}
         >
-          <Show
-            when={posterUrl()}
-            fallback={<span class="chat-message-image chat-video-preview__placeholder" />}
-          >
-            {(url) => (
-              <img
-                class="chat-message-image"
-                src={url()}
-                alt={props.label}
-                onError={() => {
-                  if (!disposed && currentPoster === url()) {
-                    release();
-                    setPosterUrl(undefined);
-                    setFailed(true);
-                  }
-                }}
-              />
-            )}
-          </Show>
-          <span class="chat-video-preview__play" aria-hidden="true">
-            <Icon name="play" />
+          <VideoPoster getTarget={() => button} onFailed={() => setPosterFailed(true)} />
+        </Show>
+        <span class="chat-video-preview__play" aria-hidden="true">
+          <Icon name="play" />
+        </span>
+        <Show when={withoutPoster()}>
+          <span class="chat-video-preview__filename" aria-hidden="true" title={props.label}>
+            {props.label}
           </span>
-        </button>
+        </Show>
+      </button>
+      <Show when={withoutPoster()}>
+        <a
+          class="chat-video-preview__download chat-assistant-attachment-card__action"
+          href={props.src}
+          download={props.label}
+          target="_blank"
+          rel="noreferrer"
+          aria-label={downloadLabel()}
+          title={downloadLabel()}
+        >
+          <Icon name="download" />
+        </a>
       </Show>
     </div>
   );

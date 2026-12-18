@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
 import { toUSVString } from "node:util";
 import { safeParseJson } from "@openclaw/normalization-core/json-coercion";
 import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
@@ -8,6 +7,8 @@ import { inlineAuthProfileCredentialSchema } from "../agents/auth-profiles/crede
 import { coerceProfileUsageStats } from "../agents/auth-profiles/profile-usage-stats.js";
 import type { AuthProfileCredential, UserModelAuthProfile } from "../agents/auth-profiles/types.js";
 import { executeSqliteQuerySync, getNodeSqliteKysely } from "../infra/kysely-sync.js";
+import { pruneMapToMaxSize } from "../infra/map-size.js";
+import type { EngineConnection } from "../infra/sql-connection.js";
 import { registerSecretValueForRedaction } from "../logging/secret-redaction-registry.js";
 import { SECRET_STORE_VALUE_MAX_BYTES } from "../secrets/store/secret-store-validation-error.js";
 import {
@@ -28,11 +29,15 @@ import { isUserModelAuthProfileId, parseUserModelAuthProfileId } from "./user-mo
 import {
   invalidUserModelAccounts as invalidAccounts,
   readSelectedUserModelAccountRecords,
+  readUserModelAccountLinksRecord,
   readUserModelAccountRecord as readRecord,
   userModelAccountRecordValue as accountRecordValue,
   type UserModelAccountRecordName as AccountRecordName,
 } from "./user-model-account-records.kernel.js";
-import { publishUserProfileModelAccountLinksChange } from "./user-profile-events.js";
+import {
+  captureUserProfileModelAccountLinksAuthority,
+  publishUserProfileModelAccountLinksChange,
+} from "./user-profile-events.js";
 import {
   selectResolvedUserProfile,
   selectResolvedUserProfileMetadataById,
@@ -54,6 +59,7 @@ const profileSchema = z.strictObject({
   version: z.literal(1),
   credential: credentialSchema,
   usageStats: z.unknown().transform(coerceProfileUsageStats).optional(),
+  authorizationId: z.uuid().optional(),
 });
 type UserModelLinks = z.infer<typeof linksSchema>;
 
@@ -78,7 +84,7 @@ function parseRecord<T>(value: string, schema: z.ZodType<T>): T {
   return result.data;
 }
 
-function resolveOwner(db: DatabaseSync, profileId: string): string | undefined {
+function resolveOwner(db: EngineConnection, profileId: string): string | undefined {
   if (!tableExists(db, "user_profiles")) {
     return undefined;
   }
@@ -87,11 +93,10 @@ function resolveOwner(db: DatabaseSync, profileId: string): string | undefined {
     profileId,
     userProfilesDb(db).selectFrom("user_profiles").select(["id", "merged_into"]),
   );
-  // Profile display reads may return a stranded tombstone; it cannot own secrets.
   return profile && !profile.merged_into ? profile.id : undefined;
 }
 
-function requireOwner(db: DatabaseSync, profileId: string): string {
+function requireOwner(db: EngineConnection, profileId: string): string {
   const owner = resolveOwner(db, profileId);
   if (!owner) {
     throw new Error("Personal model account owner is unavailable; refresh Profile and try again.");
@@ -100,7 +105,7 @@ function requireOwner(db: DatabaseSync, profileId: string): string {
 }
 
 function writeRecord(
-  db: DatabaseSync,
+  db: EngineConnection,
   owner: string,
   name: AccountRecordName,
   value: string,
@@ -135,25 +140,31 @@ function writeRecord(
   );
 }
 
-function readLinks(db: DatabaseSync, owner: string): UserModelLinks {
+function readLinks(db: EngineConnection, owner: string): UserModelLinks {
   const raw = readRecord(db, owner, "model-accounts");
   return raw === undefined ? { version: 1, links: {} } : parseRecord(raw, linksSchema);
 }
 
-function writeLinks(db: DatabaseSync, owner: string, links: UserModelLinks): void {
+function writeLinks(db: EngineConnection, owner: string, links: UserModelLinks): void {
   writeRecord(db, owner, "model-accounts", JSON.stringify(linksSchema.parse(links)));
   publishUserProfileModelAccountLinksChange(db, owner);
 }
 
 function readProfile(
-  db: DatabaseSync,
+  db: EngineConnection,
   owner: string,
   authProfileId: string,
-): UserModelAuthProfile | undefined {
+): z.infer<typeof profileSchema> | undefined {
   if (!isUserModelAuthProfileId(authProfileId)) {
     return undefined;
   }
-  return parseProfileRecord(readRecord(db, owner, `model-account:${authProfileId}`));
+  const raw = readRecord(db, owner, `model-account:${authProfileId}`);
+  if (raw === undefined) {
+    return undefined;
+  }
+  const record = parseRecord(raw, profileSchema);
+  registerUserModelAuthProfileSecrets(record.credential);
+  return record;
 }
 
 function parseProfileRecord(raw: string | undefined): UserModelAuthProfile | undefined {
@@ -165,7 +176,6 @@ function parseProfileRecord(raw: string | undefined): UserModelAuthProfile | und
   return { credential, usageStats };
 }
 
-// Redaction is process-local; both native reads and host message results register secrets.
 export function registerUserModelAuthProfileSecrets(credential: AuthProfileCredential): void {
   if (credential.type === "oauth") {
     registerSecretValueForRedaction(credential.access);
@@ -182,7 +192,7 @@ export function registerUserModelAuthProfileSecrets(credential: AuthProfileCrede
   }
 }
 
-function encodeUserModelAuthProfile(profile: UserModelAuthProfile): string {
+export function encodeUserModelAuthProfile(profile: UserModelAuthProfile): string {
   return JSON.stringify(profileSchema.parse({ version: 1, ...profile }));
 }
 
@@ -195,16 +205,19 @@ export function normalizeUserModelAuthProfile(profile: UserModelAuthProfile): Us
 }
 
 function writeProfile(
-  db: DatabaseSync,
+  db: EngineConnection,
   owner: string,
   authProfileId: string,
   profile: UserModelAuthProfile,
+  authorizationId: string | undefined,
   replacement = false,
-): void {
-  writeRecord(db, owner, `model-account:${authProfileId}`, encodeUserModelAuthProfile(profile));
+): UserModelAuthProfile {
+  const record = profileSchema.parse({ version: 1, ...profile, authorizationId });
+  writeRecord(db, owner, `model-account:${authProfileId}`, JSON.stringify(record));
   personalCredentialPublication.stagePostimages(db, [
-    { id: authProfileId, credential: profile.credential, replacement },
+    { id: authProfileId, credential: record.credential, authorizationId, replacement },
   ]);
+  return { credential: record.credential, usageStats: record.usageStats };
 }
 
 function accountLinks(record: UserModelLinks): UserProfileAuthLink[] {
@@ -213,7 +226,7 @@ function accountLinks(record: UserModelLinks): UserProfileAuthLink[] {
     .flatMap(([provider, link]) => (link ? [{ provider, ...link }] : []));
 }
 
-function credentialOwner(db: DatabaseSync, authProfileId: string): string | undefined {
+function credentialOwner(db: EngineConnection, authProfileId: string): string | undefined {
   const locator = parseUserModelAuthProfileId(authProfileId);
   return locator ? resolveOwner(db, locator.ownerProfileId) : undefined;
 }
@@ -233,7 +246,6 @@ function accountSummary(authProfileId: string, value: string, links: UserModelLi
   };
 }
 
-/** Owner-only control-plane inventory; runtime selection never enumerates private accounts. */
 export function listUserModelAccounts(
   params: { profileId: string; cursor?: string },
   options: OpenClawStateDatabaseOptions = {},
@@ -286,7 +298,7 @@ export function readUserModelAccountSummary(
 }
 
 export function readUserModelAccountSummaryInDatabase(
-  db: DatabaseSync,
+  db: EngineConnection,
   params: { profileId: string; authProfileId: string },
 ): UserModelAccount | undefined {
   const owner = resolveOwner(db, params.profileId);
@@ -299,9 +311,8 @@ export function readUserModelAccountSummaryInDatabase(
     : accountSummary(params.authProfileId, value, readLinks(db, owner));
 }
 
-/** Prepare the private summary and the optional public owner label in one read operation. */
 export function readUserModelAccountSelectionInDatabase(
-  db: DatabaseSync,
+  db: EngineConnection,
   params: { profileId?: string; authProfileId: string },
 ) {
   const locator = parseUserModelAuthProfileId(params.authProfileId);
@@ -329,29 +340,21 @@ export function readUserModelAccountSelectionInDatabase(
   };
 }
 
-/** Only an explicitly selected credential is loaded; no personal account enumeration. */
 export function readUserModelAuthProfile(
   authProfileId: string,
   options: OpenClawStateDatabaseOptions = {},
 ): UserModelAuthProfile | undefined {
   return withExistingOpenClawStateDatabaseReadOnly(
-    ({ db }) => readUserModelAuthProfileInDatabase(db, authProfileId),
+    ({ db }) =>
+      readPersonalCatalogProfilesInDatabase(db, { profileId: authProfileId }).profiles[
+        authProfileId
+      ],
     options,
   );
 }
 
-export function readUserModelAuthProfileInDatabase(
-  db: DatabaseSync,
-  authProfileId: string,
-): UserModelAuthProfile | undefined {
-  return readPersonalCatalogProfilesInDatabase(db, { profileId: authProfileId }).profiles[
-    authProfileId
-  ];
-}
-
-/** The catalog reads only explicit pins or linked credentials from its admitted reader. */
 export function readPersonalCatalogProfilesInDatabase(
-  db: DatabaseSync,
+  db: EngineConnection,
   selection: PersonalCatalogSelection,
 ): PersonalCatalogProfiles {
   const links =
@@ -370,21 +373,23 @@ export function readPersonalCatalogProfilesInDatabase(
   return { links, profiles };
 }
 
-/** The canonical OAuth/usage owners mutate one exact private credential under the DB lock. */
 export function updateUserModelAuthProfile(
   authProfileId: string,
   update: (profile: UserModelAuthProfile) => boolean,
   options: OpenClawStateDatabaseOptions = {},
-  admit?: (stage: "transaction" | "commit") => void,
+  admit?: (
+    operation: { stage: "transaction" } | { stage: "commit"; profile: UserModelAuthProfile },
+  ) => void,
 ): boolean {
+  admit?.({ stage: "transaction" });
   return runOpenClawStateWriteTransaction(
     ({ db }) => {
-      admit?.("transaction");
       const owner = credentialOwner(db, authProfileId);
-      const current = owner ? readProfile(db, owner, authProfileId) : undefined;
-      if (!owner || !current) {
+      const record = owner ? readProfile(db, owner, authProfileId) : undefined;
+      if (!owner || !record) {
         return false;
       }
+      const current = { credential: record.credential, usageStats: record.usageStats };
       const provider = current.credential.provider;
       if (!update(current)) {
         return false;
@@ -392,8 +397,8 @@ export function updateUserModelAuthProfile(
       if (current.credential.provider !== provider) {
         throw new Error("A personal model account refresh cannot change its provider.");
       }
-      writeProfile(db, owner, authProfileId, current);
-      admit?.("commit");
+      const profile = writeProfile(db, owner, authProfileId, current, record.authorizationId);
+      admit?.({ stage: "commit", profile });
       return true;
     },
     options,
@@ -401,7 +406,37 @@ export function updateUserModelAuthProfile(
   );
 }
 
-/** Credential and selection commit together, after revalidating the live authorization. */
+export function readPersonalAuthProfileAuthorizationInDatabase(
+  db: EngineConnection,
+  authProfileId: string,
+): { ownerProfileId: string; authorizationId?: string } | undefined {
+  const ownerProfileId = credentialOwner(db, authProfileId);
+  const raw = ownerProfileId && readRecord(db, ownerProfileId, `model-account:${authProfileId}`);
+  if (!ownerProfileId || raw === undefined) {
+    return undefined;
+  }
+  return { ownerProfileId, authorizationId: parseRecord(raw, profileSchema).authorizationId };
+}
+
+export function enrollPersonalAuthProfileAuthorizationInDatabase(
+  db: EngineConnection,
+  params: { profileId: string; authProfileId: string },
+): { ownerProfileId: string; authorizationId: string } | undefined {
+  const owner = credentialOwner(db, params.authProfileId);
+  if (!owner || resolveOwner(db, params.profileId) !== owner) {
+    return undefined;
+  }
+  const record = readProfile(db, owner, params.authProfileId);
+  if (!record) {
+    return undefined;
+  }
+  const authorizationId = record.authorizationId ?? randomUUID();
+  if (!record.authorizationId) {
+    writeProfile(db, owner, params.authProfileId, record, authorizationId);
+  }
+  return { ownerProfileId: owner, authorizationId };
+}
+
 export function connectUserModelAccount(
   params: {
     ownerProfileId: string;
@@ -413,6 +448,7 @@ export function connectUserModelAccount(
 ): { authProfileId: string; links: UserProfileAuthLink[] } {
   const credential = credentialSchema.parse(params.credential);
   const replacement = params.replacement;
+  params.assertCurrent("transaction");
   return runOpenClawStateWriteTransaction(
     ({ db }) => {
       const owner = requireOwner(db, params.ownerProfileId);
@@ -427,8 +463,7 @@ export function connectUserModelAccount(
           JSON.stringify(replacement.credential);
       const authProfileId = canReplace ? replacement.id : `personal:${owner}:${randomUUID()}`;
       record.links[credential.provider] = { authProfileId, updatedAt: Date.now() };
-      params.assertCurrent("transaction");
-      writeProfile(db, owner, authProfileId, { credential }, true);
+      writeProfile(db, owner, authProfileId, { credential }, randomUUID(), true);
       writeLinks(db, owner, record);
       params.assertCurrent("commit");
       return { authProfileId, links: accountLinks(record) };
@@ -438,7 +473,6 @@ export function connectUserModelAccount(
   );
 }
 
-/** Private provider preparation only; control-plane replies never contain this credential. */
 export function readSelectedUserModelAccount(
   profileId: string,
   provider: string,
@@ -468,14 +502,18 @@ export function listUserProfileAuthLinks(
 }
 
 export function listUserProfileAuthLinksInDatabase(
-  db: DatabaseSync,
+  db: EngineConnection,
   profileId: string,
 ): UserProfileAuthLink[] {
-  const owner = resolveOwner(db, profileId);
-  return owner ? accountLinks(readLinks(db, owner)) : [];
+  const raw = readUserModelAccountLinksRecord(db, profileId);
+  return raw === undefined ? [] : accountLinks(parseRecord(raw, linksSchema));
 }
 
-/** Fresh private account selections are read on the shared-state reader, never the Gateway thread. */
+const userProfileAuthLinks = new Map<
+  string,
+  { links: UserProfileAuthLink[]; isCurrent: () => boolean }
+>();
+
 export async function listUserProfileAuthLinksAsync(
   profileId: string,
   options: Pick<OpenClawStateDatabaseOptions, "path" | "env"> & {
@@ -483,16 +521,24 @@ export async function listUserProfileAuthLinksAsync(
   } = {},
 ): Promise<UserProfileAuthLink[]> {
   const context = options.context ?? captureOpenClawStateReadWorkerContext(options);
+  const key = JSON.stringify([context.admission.databasePath, profileId]);
+  const cached = userProfileAuthLinks.get(key);
+  if (cached?.isCurrent()) {
+    return cached.links.map((link) => Object.assign({}, link));
+  }
+  const isCurrent = captureUserProfileModelAccountLinksAuthority(context.admission, profileId);
   const reply = await executeExistingOpenClawStateRead(
     { path: context.admission.databasePath, env: context.environment },
     { type: "userModelAccounts.links", profileId },
     { context, current: true, preferIndependentWarmRead: true },
   );
   context.admission.assertCurrent();
-  return reply?.links ?? [];
+  const links = reply?.links ?? [];
+  userProfileAuthLinks.set(key, { links, isCurrent });
+  pruneMapToMaxSize(userProfileAuthLinks, 512);
+  return links.map((link) => Object.assign({}, link));
 }
 
-/** Apply Doctor's verified credential renames without changing account selections or ownership. */
 export function renameUserProfileAuthLinks(
   profileIdMap: ReadonlyMap<string, string>,
   options: OpenClawStateDatabaseOptions = {},
@@ -517,7 +563,6 @@ export function renameUserProfileAuthLinks(
       ).rows;
       const replacements: Array<{ owner: string; value: string }> = [];
       for (const row of rows) {
-        // Merge owns aliases and stranded secrets; a rename must not revive or transfer them.
         if (resolveOwner(db, row.scope_id) !== row.scope_id) {
           continue;
         }
@@ -539,7 +584,6 @@ export function renameUserProfileAuthLinks(
           replacements.push({ owner: row.scope_id, value });
         }
       }
-      // All records are valid before the first write; changing only value preserves selection metadata.
       for (const { owner, value } of replacements) {
         executeSqliteQuerySync(
           db,
@@ -571,6 +615,7 @@ export function setUserProfileAuthLink(
   },
   options: OpenClawStateDatabaseOptions = {},
 ): UserProfileAuthLink[] {
+  params.assertCurrent?.("transaction");
   return runOpenClawStateWriteTransaction(
     ({ db }) => {
       const owner = requireOwner(db, params.profileId);
@@ -586,7 +631,6 @@ export function setUserProfileAuthLink(
         authProfileId: params.authProfileId,
         updatedAt: Date.now(),
       };
-      params.assertCurrent?.("transaction");
       writeLinks(db, owner, record);
       params.assertCurrent?.("commit");
       return accountLinks(record);
@@ -600,14 +644,12 @@ export function clearUserProfileAuthLink(
   params: Omit<Parameters<typeof setUserProfileAuthLink>[0], "authProfileId">,
   options: OpenClawStateDatabaseOptions = {},
 ): UserProfileAuthLink[] {
+  params.assertCurrent?.("transaction");
   return runOpenClawStateWriteTransaction(
     ({ db }) => {
       const owner = requireOwner(db, params.profileId);
       const record = readLinks(db, owner);
-      // Keep an explicit disconnect so a later identity merge cannot resurrect a link.
-      // Existing sessions retain their exact credential; new sessions use shared defaults.
       record.links[params.provider] = null;
-      params.assertCurrent?.("transaction");
       writeLinks(db, owner, record);
       params.assertCurrent?.("commit");
       return accountLinks(record);
@@ -617,8 +659,7 @@ export function clearUserProfileAuthLink(
   );
 }
 
-/** Transfer only the current live source; never adopt secrets stranded on old aliases. */
-export function mergeUserModelAccounts(db: DatabaseSync, source: string, target: string): void {
+export function mergeUserModelAccounts(db: EngineConnection, source: string, target: string): void {
   if (!tableExists(db, "secret_store_entries")) {
     return;
   }
@@ -634,8 +675,6 @@ export function mergeUserModelAccounts(db: DatabaseSync, source: string, target:
     });
   }
   const query = getNodeSqliteKysely<Pick<DB, "secret_store_entries">>(db);
-  // Keep exact credential IDs for old session pins without loading every token
-  // into memory or combining individually bounded secrets into one larger value.
   executeSqliteQuerySync(
     db,
     query

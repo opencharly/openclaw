@@ -36,7 +36,7 @@ export function isOpenClawCliImageCachePath(filePath: string): boolean {
 
 export function resolveMediaFactLocalRef(fact: MediaFact): MediaFileRef | undefined {
   const mediaUri =
-    fact.staged && fact.path
+    (fact.staged || fact.workspaceDir) && fact.path && !fact.path.startsWith("media://")
       ? undefined
       : [fact.url, fact.path].find((value) => value?.startsWith("media://inbound/"));
   const identity = mediaUri ?? fact.path ?? fact.url;
@@ -85,9 +85,6 @@ export function mediaFactToImageRef(fact: MediaFact, factIndex: number): MediaIm
   };
 }
 
-// Guards for transports that cannot carry attachments (paired-node CLI): only
-// facts that will actually hydrate an image count; described/remote-only facts
-// whose hydration is suppressed must not block text-only prompts.
 export function hasHydratableMediaImages(media?: readonly MediaFact[]): boolean {
   return normalizeMediaFacts(media)
     .map(mediaFactToImageRef)

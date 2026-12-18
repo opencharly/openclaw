@@ -67,10 +67,11 @@ enable **OpenClaw** in Chrome. OpenClaw never restarts Chrome or approves its
 permission prompt for you. The request applies to all profiles in that Chrome
 user-data directory. Chrome controls approval in each profile.
 
-The native macOS app prepares this automatically after primary launch and
-after successful CLI installation or updates. Packaged apps use their validated
-private runtime, so a remote-only Mac does not need a separate CLI install.
-Automatic registration belongs to the default app profile; named profiles keep
+The native macOS app does not inspect or change Chrome data on startup. Choose
+**Set up Chrome on this device** to prepare the extension. Packaged apps use their
+validated private runtime, so a remote-only Mac does not need a separate CLI
+install. After you start setup, the default app profile refreshes
+registration on CLI updates during that app session. Named profiles keep
 explicit setup because Chrome shares one native-host registration per user.
 
 **Dashboard → Settings → This Mac → Browser → Set up Chrome on this device** retries
@@ -90,13 +91,13 @@ removal/disable choices. Development builds need an existing CLI, and Windows
 Tauri test builds do not provision this runtime. Remote-only desktop connections
 still need a browser node on the Chrome host to expose its tabs to the Gateway.
 
-The **This Mac** page checks installation when opened and when you return from
-Chrome. An existing extension shows **Installed**, including when Chrome still
+Choose **Refresh setup status** on the **This Mac** page to check installation.
+Opening settings or returning from Chrome does not inspect browser data. An existing extension shows **Installed**, including when Chrome still
 needs you to enable it. If its local helper is missing, **Set up Chrome on this device**
 repairs automatic pairing without treating the extension as absent. **Refresh setup
 status** refreshes this status without installing anything. Installation status
 does not prove a live connection; open the extension to check that separately.
-Older Mac app versions keep their setup action when automatic status checks are
+Older Mac app versions keep their setup action when status checks are
 unavailable. Update the Mac app to detect an existing installation without
 running setup.
 
@@ -308,6 +309,10 @@ The daemon uses the same per-host relay key and stays alive while an extension
 or CDP client is connected. After both disconnect, it exits following ten
 minutes of inactivity, checked every 30 seconds. Closing Chrome alone does not
 stop it while a CDP client remains connected. A later reconnect can wake it again.
+The daemon also exits, even with connected clients, when an app or package
+update replaces or removes the installation it was started from. Attached CDP
+clients must reconnect. The extension's reconnect starts a daemon from the
+current installation, usually within a minute.
 
 The standalone daemon defaults to **v2-only authentication**, independently of
 the Gateway relay's legacy default. Only an explicit
@@ -333,7 +338,8 @@ The daemon's stricter v2-only default is compatible with Gateway's default.
 
 - **All tabs** exposes every eligible ordinary tab in that Chrome profile,
   except tabs paused for the current browser session. Use **Pause on this tab**
-  and **Allow on this tab** in the popup.
+  and **Allow on this tab** in the popup. Pauses survive extension reloads and
+  updates, and end when you restart Chrome.
 - **Selected tabs** uses the **OpenClaw** tab group as the access-control
   boundary. Moving a tab into the group grants access. Moving it out revokes
   access.
@@ -344,12 +350,24 @@ in flight. Agent-created tabs stay in the OpenClaw group in either mode.
 
 The extension excludes incognito tabs, internal pages such as `chrome://` and
 `chrome-extension://`, and tabs without a usable current URL. `file://` access
-also requires Chrome's **Allow access to file URLs** setting.
+also requires Chrome's **Allow access to file URLs** setting. Opening an extension
+page retires its relay debugger before the privileged document loads. Extension
+pages cannot load inside relay-controlled frames. Relay-issued navigation to the
+browser relay's own extension pages is rejected.
 
 An agent-created tab may start at `about:blank` while a CDP client initializes
 it before navigating. The extension allows that specific initial tab, keeps it
 in the OpenClaw group, and applies the same pause and access-mode controls.
 Normal navigation keeps the tab available in either access mode.
+In-flight CDP cache and extra-header settings also survive allowed navigation.
+Extension-relay tabs keep service-worker interception enabled to protect the
+extension's own pages. Requests to enable service-worker bypass return an error;
+use a managed browser profile when a workflow requires bypass. Pausing access,
+removing a selected tab from the OpenClaw
+group, or detaching its debugger still rejects in-flight command results.
+Document reads interrupted by an allowed navigation report that the document
+changed. Inspect the current page before retrying; this error does not require
+granting access again.
 Existing blank tabs, manually grouped blanks, and other `about:` pages remain
 unavailable. Navigating away, replacing the tab, or restarting or reconnecting
 the extension ends the initial blank admission. Returning to `about:blank`
@@ -549,11 +567,14 @@ invalidate another client's snapshot refs. This is not an isolated browser per
 client or complete isolation of every CDP domain and competing client policy.
 A complete tab-list request returns an error when native targets cannot yet be
 matched to Playwright pages, rather than reporting a partial list as complete.
-Pages that Chrome permanently refuses to debug, such as the Chrome Web Store,
-are excluded from this list. The Gateway logs a warning naming the skipped tab
-and Chrome's refusal; ordinary tabs remain available. Transient attachment
-failures still fail the complete request. This handling is Gateway-side and
-does not require a new Chrome extension release.
+Pages that Chrome permanently refuses to debug, such as the Chrome Web Store
+or tabs Chrome reports as "Cannot attach to this target.", are excluded from
+this list. An updated extension also uses this refusal for tabs containing a
+protected OpenClaw extension frame, so existing Gateways can keep listing healthy
+tabs during a staggered upgrade. The Gateway warns the first time it skips a tab
+for a given refusal, then retries on each listing without repeating the same warning. Ordinary tabs
+remain available. Transient attachment failures still fail the complete request. Inventory handling is Gateway-side;
+the protected-extension-frame denial requires an updated Chrome extension.
 
 If the extension connection drops, its debugger attachments retire before the
 replacement connection reattaches. An uncertain native Fetch operation also
@@ -598,6 +619,11 @@ authorization header.
 cannot use Browser Relay Authentication v2. It
 works only while `browser.extensionRelay.allowLegacyAuth=true` and prints the
 legacy credential on request.
+
+Replacing or removing the host's relay key retires connections authenticated
+with that key. Re-pair the extension and reconnect CDP clients with the current
+key before sending more commands. For a suspected compromise, follow
+[Operator incident response](/gateway/security/operator-incident-response).
 
 ## Permissions
 

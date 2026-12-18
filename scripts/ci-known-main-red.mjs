@@ -137,8 +137,6 @@ async function latestMainRuns(api, repository) {
   if (!Array.isArray(result.workflow_runs)) {
     throw new Error("Missing scheduled CI inventory");
   }
-  // Never substitute a dispatch, a PR artifact, or an older usable red for the
-  // latest completed hourly run. Unrecognized evidence keeps the PR blocking.
   const runs = result.workflow_runs.toSorted((a, b) => b.run_number - a.run_number);
   if (runs.some((run) => !scheduledRun(run, repository))) {
     throw new Error("Untrusted scheduled CI inventory");
@@ -202,18 +200,37 @@ export async function readCiRunJobs(options, run) {
   return runJobs(client(options), run);
 }
 
-/** Attribution is advisory; the stricter gate exemption below keeps its own admission rules. */
-export function createMainFailureClassifier(options) {
+export function createMainCiEvidence(options) {
   const api = client(options);
+  let runs;
+  const jobs = new Map();
+  return {
+    api,
+    runs() {
+      runs ??= latestMainRuns(api, options.repository);
+      return runs;
+    },
+    jobs(run) {
+      const key = `${run.id}:${run.run_attempt}`;
+      if (!jobs.has(key)) {
+        jobs.set(key, runJobs(api, run));
+      }
+      return jobs.get(key);
+    },
+  };
+}
+
+export function createMainFailureClassifier(options, mainEvidence = createMainCiEvidence(options)) {
+  const { api } = mainEvidence;
   let evidence;
   const baseline = async () => {
     let run;
     try {
-      [run] = await latestMainRuns(api, options.repository);
+      [run] = await mainEvidence.runs();
       if (!run) {
         return { reason: "No completed scheduled main CI run" };
       }
-      return { run, jobs: await runJobs(api, run) };
+      return { run, jobs: await mainEvidence.jobs(run) };
     } catch {
       return { run, reason: "Main CI evidence unavailable" };
     }
@@ -247,9 +264,7 @@ export function createMainFailureClassifier(options) {
       if (["success", "failure", "timed_out"].includes(mainJob.conclusion)) {
         try {
           scopeMatches = await compareSelectedScope(api, job, mainJob);
-        } catch {
-          // Older or unavailable logs cannot establish a selected-scope comparison.
-        }
+        } catch {}
       }
       if (scopeMatches === false) {
         return {
@@ -319,11 +334,11 @@ export function createMainFailureClassifier(options) {
   };
 }
 
-async function readMainFailures(api, run) {
-  const jobs = await runJobs(api, run);
+async function readMainFailures(mainEvidence, run) {
+  const jobs = await mainEvidence.jobs(run);
   const signatures = [];
   for (const job of jobs) {
-    signatures.push(...(await jobFailures(api, job, false)));
+    signatures.push(...(await jobFailures(mainEvidence.api, job, false)));
   }
   return signatures;
 }
@@ -361,8 +376,6 @@ async function pullFacts(api, options) {
 }
 
 async function untouched(api, ref, files, signatures) {
-  // Changes to the execution environment can forge output or change behavior
-  // outside a test's direct subjects. They never receive a main-red exception.
   if (
     files.some(
       (file) =>
@@ -395,8 +408,6 @@ async function untouched(api, ref, files, signatures) {
       return false;
     }
     const text = Buffer.from(source.content, "base64").toString("utf8");
-    // Workspace aliases are direct subjects only after their immutable main
-    // manifest proves package identity. Guard the whole package, including exports.
     const subjects = new Set([`${posix.dirname(file)}/`]);
     const aliases = new Map();
     for (const match of text.matchAll(/(["'])(@openclaw\/([a-z0-9-]+)(?:\/[^"'\\\s]+)?)\1/gu)) {
@@ -426,7 +437,6 @@ async function untouched(api, ref, files, signatures) {
     for (const [alias, resolved] of aliases) {
       checkedText = checkedText.replaceAll(alias, resolved);
     }
-    // An unresolved alias or computed import has no proven direct subject.
     if (
       /["'](?:@[^"'\s]+\/|openclaw\/|#[^"'\s]+)/u.test(checkedText) ||
       /(?:from\s*|import\s*(?:\()?|require\s*\(|(?:vi\s*\.\s*)?(?:mock|doMock|unmock|doUnmock|importActual|importMock)\s*\()\s*["'](?!\.{1,2}\/|node:|vitest["'])/u.test(
@@ -444,8 +454,6 @@ async function untouched(api, ref, files, signatures) {
     ) {
       return false;
     }
-    // A directory guard deliberately over-approximates direct subjects. Local
-    // imports and mocks can reach sibling owners outside that directory too.
     for (const match of text.matchAll(/["'](\.{1,2}\/[^"'\n]+)["']/gu)) {
       const resolved = posix.normalize(posix.join(posix.dirname(file), match[1]));
       const subject = posix.dirname(resolved);
@@ -461,11 +469,11 @@ async function untouched(api, ref, files, signatures) {
   return true;
 }
 
-export function createKnownMainRed(options) {
-  const api = client(options);
+export function createKnownMainRed(options, mainEvidence = createMainCiEvidence(options)) {
+  const { api } = mainEvidence;
   let evidence;
   const baseline = async () => {
-    const [run] = await latestMainRuns(api, options.repository);
+    const [run] = await mainEvidence.runs();
     if (!run || run.conclusion === "success") {
       return null;
     }
@@ -488,8 +496,6 @@ export function createKnownMainRed(options) {
     }
     if (run.head_sha !== main.object.sha) {
       const since = await api(`/compare/${run.head_sha}...${main.object.sha}`);
-      // A newer main fix must retire the exemption before the next hourly run.
-      // Compare returns at most 300 files; a saturated inventory is unproven.
       if (
         since.status !== "ahead" ||
         !Array.isArray(since.files) ||
@@ -502,7 +508,7 @@ export function createKnownMainRed(options) {
         ...since.files.flatMap((file) => [file.filename, file.previous_filename].filter(Boolean)),
       );
     }
-    const failures = await readMainFailures(api, run);
+    const failures = await readMainFailures(mainEvidence, run);
     return {
       run,
       files,

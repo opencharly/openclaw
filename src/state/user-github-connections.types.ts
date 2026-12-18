@@ -84,6 +84,22 @@ export type UserGitHubConnected = z.infer<typeof connected>;
 export type UserGitHubDevice = z.infer<typeof device>;
 export type UserGitHubTokenPair = z.infer<typeof tokenPair>;
 
+export function requirePendingUserGitHubConnection(
+  record: UserGitHubConnection | undefined,
+  generation: string,
+  requestId: string,
+): UserGitHubConnection & { pending: NonNullable<UserGitHubConnection["pending"]> } {
+  if (
+    !record?.pending ||
+    record.generation !== generation ||
+    record.pending.requestId !== requestId ||
+    record.pending.expiresAtMs <= Date.now()
+  ) {
+    throw new Error("My GitHub authorization changed or expired; start again.");
+  }
+  return { ...record, pending: record.pending };
+}
+
 export type UserGitHubConnectionAuthority = {
   generation: string;
   selection:
@@ -97,7 +113,6 @@ const connectionCommitSchema = z.strictObject({
 });
 export type UserGitHubConnectionCommit = z.infer<typeof connectionCommitSchema>;
 
-/** Source snapshots carry only the connection facts needed for publication authority. */
 export function projectUserGitHubConnectionAuthority(
   connection: UserGitHubConnection | undefined,
 ): UserGitHubConnectionAuthority | null {
@@ -161,7 +176,7 @@ export type UserGitHubRefreshMutation = {
   result:
     | { kind: "rotated"; tokens: UserGitHubTokenPair; receivedAtMs: number }
     | { kind: "materialized"; login: string }
-    | { kind: "failed"; failure: "failed" | "expired" };
+    | { kind: "failed"; failure: "failed" | "expired"; restore?: boolean };
 };
 
 export type UserGitHubConnectionEntry = { owner: string; connection: UserGitHubConnection };

@@ -3,6 +3,22 @@
   "description": "Self-hosted gateway that connects Discord, Google Chat, iMessage, Matrix, Microsoft Teams, Signal, Slack, Telegram, WhatsApp, Zalo, and more to AI coding agents. Run one Gateway process on your own machine and message your AI assistant from anywhere.",
   "redirects": [
     {
+      "source": "/concepts/dreaming",
+      "destination": "/concepts/memory#existing-dreaming-data"
+    },
+    {
+      "source": "/start/teams",
+      "destination": "/start/multiplayer"
+    },
+    {
+      "source": "/gateway/team-server",
+      "destination": "/start/multiplayer"
+    },
+    {
+      "source": "/cli/claws",
+      "destination": "/cli/templates"
+    },
+    {
       "source": "/cli/commitments",
       "destination": "/automation#retired-inferred-commitments"
     },
@@ -24,7 +40,11 @@
     },
     {
       "source": "/plugins/reference/linux-canvas",
-      "destination": "/platforms/linux#retired-linux-canvas"
+      "destination": "/tools/show-widget"
+    },
+    {
+      "source": "/plugins/reference/openclaw-id-access",
+      "destination": "/concepts/experimental-features#managing-remote-access"
     },
     {
       "source": "/plugins/reference/open-prose",
@@ -35,8 +55,140 @@
       "destination": "/web/dashboards#retired-workspaces"
     },
     {
+      "source": "/plugins/reference/admin-http-rpc",
+      "destination": "/plugins/admin-http-rpc"
+    },
+    {
+      "source": "/plugins/reference/agent-guidance",
+      "destination": "/plugins/agent-guidance"
+    },
+    {
+      "source": "/plugins/reference/agentsapi",
+      "destination": "/plugins/agentsapi"
+    },
+    {
+      "source": "/plugins/reference/apple-fm",
+      "destination": "/plugins/apple-fm"
+    },
+    {
+      "source": "/plugins/reference/beam",
+      "destination": "/plugins/beam"
+    },
+    {
+      "source": "/plugins/reference/cloudflare",
+      "destination": "/plugins/cloudflare"
+    },
+    {
+      "source": "/plugins/reference/copilot",
+      "destination": "/plugins/copilot"
+    },
+    {
+      "source": "/plugins/reference/facetime",
+      "destination": "/plugins/facetime"
+    },
+    {
+      "source": "/plugins/reference/geolocation",
+      "destination": "/plugins/geolocation"
+    },
+    {
+      "source": "/plugins/reference/github",
+      "destination": "/plugins/github"
+    },
+    {
+      "source": "/plugins/reference/google-meet",
+      "destination": "/plugins/google-meet"
+    },
+    {
+      "source": "/plugins/reference/knowledge",
+      "destination": "/plugins/knowledge"
+    },
+    {
+      "source": "/plugins/reference/llama-cpp",
+      "destination": "/plugins/llama-cpp"
+    },
+    {
+      "source": "/plugins/reference/logbook",
+      "destination": "/plugins/logbook"
+    },
+    {
+      "source": "/plugins/reference/mcp-relay",
+      "destination": "/plugins/mcp-relay"
+    },
+    {
+      "source": "/plugins/reference/memory-lancedb",
+      "destination": "/plugins/memory-lancedb"
+    },
+    {
+      "source": "/plugins/reference/memory-wiki",
+      "destination": "/plugins/memory-wiki"
+    },
+    {
+      "source": "/plugins/reference/muse",
+      "destination": "/plugins/muse"
+    },
+    {
+      "source": "/plugins/reference/oc-path",
+      "destination": "/plugins/oc-path"
+    },
+    {
+      "source": "/plugins/reference/onepassword",
+      "destination": "/plugins/onepassword"
+    },
+    {
+      "source": "/plugins/reference/onnx",
+      "destination": "/plugins/onnx"
+    },
+    {
+      "source": "/plugins/reference/parallel",
+      "destination": "/tools/parallel-search"
+    },
+    {
+      "source": "/plugins/reference/session-share",
+      "destination": "/plugins/session-share"
+    },
+    {
+      "source": "/plugins/reference/slack-huddles",
+      "destination": "/plugins/slack-huddles"
+    },
+    {
+      "source": "/plugins/reference/subq",
+      "destination": "/plugins/subq"
+    },
+    {
+      "source": "/plugins/reference/team-reports",
+      "destination": "/plugins/team-reports"
+    },
+    {
+      "source": "/plugins/reference/teams-meetings",
+      "destination": "/plugins/teams-meetings"
+    },
+    {
+      "source": "/plugins/reference/typesafe",
+      "destination": "/plugins/typesafe"
+    },
+    {
+      "source": "/plugins/reference/vault",
+      "destination": "/plugins/vault"
+    },
+    {
+      "source": "/plugins/reference/voice-call",
+      "destination": "/plugins/voice-call"
+    },
+    {
+      "source": "/plugins/reference/workboard",
+      "destination": "/plugins/workboard"
+    },
+    {
+      "source": "/plugins/reference/zalouser",
+      "destination": "/plugins/zalouser"
+    },
+    {
+      "source": "/plugins/reference/zoom-meetings",
+      "destination": "/plugins/zoom-meetings"
+    },
+    {
       "source": "/providers/qwen-oauth",
-      "destination": "/providers/qwen#retired-qwen-portal-authentication"
+      "destination": "/providers/qwen#getting-started"
     },
     {
       "source": "/refactor/canvas",
@@ -851,6 +1003,10 @@
       "destination": "/tools/skills"
     },
     {
+      "source": "/tools/creating-skills",
+      "destination": "/tools/skills#create-a-skill"
+    },
+    {
       "source": "/skill-workshop",
       "destination": "/tools/skill-workshop"
     },
@@ -952,7 +1108,7 @@
     },
     {
       "source": "/test",
-      "destination": "/reference/test"
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/reference/test.md"
     },
     {
       "source": "/thinking",
@@ -977,6 +1133,14 @@
     {
       "source": "/updating",
       "destination": "/install/updating"
+    },
+    {
+      "source": "/install/updating/rollback-and-recovery",
+      "destination": "/cli/update/repair-and-recovery"
+    },
+    {
+      "source": "/install/update-troubleshooting",
+      "destination": "/cli/update/repair-and-recovery"
     },
     {
       "source": "/voicewake",
@@ -1216,7 +1380,7 @@
     },
     {
       "source": "/ci/control-ui-size-budgets",
-      "destination": "/ci/pipeline#control-ui-size-budgets"
+      "destination": "/ci/pipeline#control-ui-assets"
     },
     {
       "source": "/ci/watching-pull-request-ci",
@@ -1321,6 +1485,162 @@
     {
       "source": "/plugins/webhooks",
       "destination": "/automation#background-execution-and-workflows"
+    },
+    {
+      "source": "/providers/liquid-inference",
+      "destination": "/providers/architect-inference"
+    },
+    {
+      "source": "/reference/test",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/reference/test.md"
+    },
+    {
+      "source": "/reference/test/docker",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/reference/test/docker.md"
+    },
+    {
+      "source": "/reference/test/lanes",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/reference/test/lanes.md"
+    },
+    {
+      "source": "/reference/test/local",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/reference/test/local.md"
+    },
+    {
+      "source": "/reference/test/performance",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/reference/test/performance.md"
+    },
+    {
+      "source": "/reference/test/remote-proof",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/reference/test/remote-proof.md"
+    },
+    {
+      "source": "/reference/test/runner-internals",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/reference/test/runner-internals.md"
+    },
+    {
+      "source": "/reference/database-schemas/code-change-rules",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/reference/database-schemas/code-change-rules.md"
+    },
+    {
+      "source": "/reference/database-schemas/storage-changes",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/reference/database-schemas/storage-changes.md"
+    },
+    {
+      "source": "/reference/database-schemas/worker-access",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/reference/database-schemas/worker-access.md"
+    },
+    {
+      "source": "/reference/database-schemas/worker-access-inventory",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/reference/database-schemas/worker-access-inventory.md"
+    },
+    {
+      "source": "/reference/scripts/github-transport",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/reference/scripts/github-transport.md"
+    },
+    {
+      "source": "/reference/scripts/merge-admission",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/reference/scripts/merge-admission.md"
+    },
+    {
+      "source": "/reference/scripts/merge-recovery",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/reference/scripts/merge-recovery.md"
+    },
+    {
+      "source": "/reference/scripts/pr-preparation",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/reference/scripts/pr-preparation.md"
+    },
+    {
+      "source": "/reference/scripts/pr-tooling",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/reference/scripts/pr-tooling.md"
+    },
+    {
+      "source": "/reference/scripts/prior-ci",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/reference/scripts/prior-ci.md"
+    },
+    {
+      "source": "/reference/scripts/remote-gates",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/reference/scripts/remote-gates.md"
+    },
+    {
+      "source": "/reference/scripts/pr-orphan-refs",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/reference/scripts/pr-orphan-refs.md"
+    },
+    {
+      "source": "/help/testing",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/help/testing.md"
+    },
+    {
+      "source": "/help/testing-live",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/help/testing-live.md"
+    },
+    {
+      "source": "/help/testing-live/acp-and-codex",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/help/testing-live/acp-and-codex.md"
+    },
+    {
+      "source": "/help/testing-live/cli-backends",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/help/testing-live/cli-backends.md"
+    },
+    {
+      "source": "/help/testing-live/long-context-and-matrix",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/help/testing-live/long-context-and-matrix.md"
+    },
+    {
+      "source": "/help/testing-live/media-providers",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/help/testing-live/media-providers.md"
+    },
+    {
+      "source": "/help/testing-live/model-smoke",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/help/testing-live/model-smoke.md"
+    },
+    {
+      "source": "/help/testing-live/quick-smokes",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/help/testing-live/quick-smokes.md"
+    },
+    {
+      "source": "/help/testing-updates-plugins",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/help/testing-updates-plugins.md"
+    },
+    {
+      "source": "/help/testing/boundary-scenarios",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/help/testing/boundary-scenarios.md"
+    },
+    {
+      "source": "/help/testing/contracts",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/help/testing/contracts.md"
+    },
+    {
+      "source": "/help/testing/control-ui-load",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/help/testing/control-ui-load.md"
+    },
+    {
+      "source": "/help/testing/docker",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/help/testing/docker.md"
+    },
+    {
+      "source": "/help/testing/fixtures",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/help/testing/fixtures.md"
+    },
+    {
+      "source": "/help/testing/live-workflows",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/help/testing/live-workflows.md"
+    },
+    {
+      "source": "/help/testing/qa-runners",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/help/testing/qa-runners.md"
+    },
+    {
+      "source": "/help/testing/released-app-compatibility",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/help/testing/released-app-compatibility.md"
+    },
+    {
+      "source": "/help/testing/suites",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/help/testing/suites.md"
+    },
+    {
+      "source": "/help/testing/writing-tests",
+      "destination": "https://github.com/openclaw/openclaw/blob/main/contributing/help/testing/writing-tests.md"
     }
   ],
   "navigation": {
@@ -1361,7 +1681,7 @@
                 "group": "Setup guides and reference",
                 "pages": [
                   "start/openclaw",
-                  "start/teams",
+                  "start/multiplayer",
                   "start/wizard-cli-reference",
                   "start/wizard-cli-automation"
                 ]
@@ -1385,6 +1705,7 @@
                   "install/node-compatibility",
                   "install/bun",
                   "install/bun-compatibility",
+                  "install/standalone",
                   "install/nix"
                 ]
               },
@@ -1397,11 +1718,9 @@
                     "group": "Updating",
                     "pages": [
                       "install/updating/update-methods",
-                      "install/updating/automatic-updates",
-                      "install/updating/rollback-and-recovery"
+                      "install/updating/automatic-updates"
                     ]
                   },
-                  "install/update-troubleshooting",
                   {
                     "group": "Migrating",
                     "pages": [
@@ -1438,6 +1757,7 @@
                   {
                     "group": "App platforms",
                     "pages": [
+                      "install/boat",
                       "install/cloudflare",
                       "install/daytona",
                       "install/exe-dev",
@@ -1464,6 +1784,7 @@
                     "pages": [
                       "install/ansible",
                       "install/docker-vm-runtime",
+                      "install/jetson",
                       "install/kubernetes",
                       "install/macos-vm",
                       "install/raspberry-pi"
@@ -1660,6 +1981,7 @@
               {
                 "group": "Agent runtime",
                 "pages": [
+                  "concepts/agents-and-templates",
                   "concepts/architecture",
                   "concepts/agent",
                   "concepts/agent-loop",
@@ -1687,6 +2009,7 @@
                   "concepts/main-session",
                   "concepts/multi-user",
                   "concepts/session",
+                  "concepts/session-controller",
                   "concepts/session-attachment",
                   "concepts/session-search",
                   "concepts/session-pruning",
@@ -1717,8 +2040,7 @@
                           "concepts/active-memory/recommended-setup",
                           "concepts/active-memory/troubleshooting"
                         ]
-                      },
-                      "concepts/dreaming"
+                      }
                     ]
                   },
                   "concepts/compaction"
@@ -1769,6 +2091,7 @@
               {
                 "group": "Plugin guides",
                 "pages": [
+                  "plugins/agent-guidance",
                   "plugins/agentsapi",
                   {
                     "group": "Codex",
@@ -1795,6 +2118,7 @@
                     ]
                   },
                   "plugins/copilot",
+                  "plugins/muse",
                   {
                     "group": "Meetings and calls",
                     "pages": [
@@ -1832,10 +2156,29 @@
                     "group": "Models and memory",
                     "pages": [
                       "plugins/apple-fm",
+                      "plugins/knowledge",
+                      {
+                        "group": "Knowledge",
+                        "pages": [
+                          "plugins/knowledge/stores-and-access",
+                          "plugins/knowledge/memory-provider",
+                          "plugins/knowledge/tools",
+                          "plugins/knowledge/records-and-ontology",
+                          "plugins/knowledge/retrieval",
+                          "plugins/knowledge/evidence",
+                          "plugins/knowledge/ingestion",
+                          "plugins/knowledge/corrections",
+                          "plugins/knowledge/local-history",
+                          "plugins/knowledge/maintenance",
+                          "plugins/knowledge/scribes",
+                          "plugins/knowledge/control-ui"
+                        ]
+                      },
                       "plugins/llama-cpp",
                       "plugins/memory-lancedb",
                       "plugins/memory-wiki",
                       "plugins/onnx",
+                      "plugins/subq",
                       "plugins/typesafe"
                     ]
                   },
@@ -1853,10 +2196,12 @@
                       "plugins/beam",
                       "plugins/cloudflare",
                       "plugins/geolocation",
+                      "plugins/github",
                       "plugins/logbook",
                       "plugins/mcp-relay",
                       "plugins/oc-path",
                       "plugins/session-share",
+                      "plugins/team-reports",
                       "plugins/workboard",
                       "plugins/zalouser"
                     ]
@@ -1867,6 +2212,7 @@
                 "group": "Building plugins",
                 "pages": [
                   "plugins/building-plugins",
+                  "plugins/runtime-compatibility",
                   "plugins/feature-plugins",
                   "plugins/tool-plugins",
                   "plugins/sdk-channel-plugins",
@@ -1917,7 +2263,6 @@
                   "tools/skill-workshop",
                   "tools/skill-workshop/personal-library",
                   "tools/self-learning",
-                  "tools/creating-skills",
                   "tools/skills-config",
                   "tools/slash-commands"
                 ]
@@ -1942,6 +2287,7 @@
                     ]
                   },
                   "automation/imap",
+                  "automation/mcp-events",
                   "automation/standing-orders",
                   "automation/hooks",
                   {
@@ -2014,9 +2360,11 @@
                           "tools/code-mode/maintainers"
                         ]
                       },
+                      "tools/autoreview",
                       "tools/llm-task",
                       "tools/lobster",
                       "tools/mcp",
+                      "tools/session-project",
                       "tools/tool-search"
                     ]
                   },
@@ -2073,6 +2421,7 @@
                     "group": "Web search",
                     "pages": [
                       "tools/web",
+                      "tools/deep-research",
                       "tools/brave-search",
                       "tools/duckduckgo-search",
                       "tools/exa-search",
@@ -2169,7 +2518,8 @@
                 "group": "Overview",
                 "pages": [
                   "providers/index",
-                  "providers/models"
+                  "providers/models",
+                  "providers/openai-compatible"
                 ]
               },
               {
@@ -2197,6 +2547,7 @@
                   {
                     "group": "Chat and coding models",
                     "pages": [
+                      "providers/abliteration",
                       "providers/alibaba",
                       "providers/anthropic",
                       "plugins/reference/anthropic-vertex",
@@ -2214,8 +2565,11 @@
                       "providers/github-copilot",
                       "providers/gmi",
                       "providers/google",
+                      "providers/google-ai-ultra-plan",
+                      "providers/google-vertex",
                       "providers/groq",
                       "providers/huggingface",
+                      "providers/levanto",
                       "providers/longcat",
                       "providers/meta",
                       "providers/minimax",
@@ -2241,7 +2595,9 @@
                       },
                       "providers/opencode",
                       "providers/opencode-go",
+                      "providers/particle",
                       "providers/perplexity-provider",
+                      "providers/poolside",
                       "providers/qianfan",
                       "providers/qwen",
                       "providers/radius",
@@ -2255,6 +2611,16 @@
                       "providers/xai",
                       "providers/xiaomi",
                       "providers/zai"
+                    ]
+                  },
+                  {
+                    "group": "Decision models",
+                    "pages": [
+                      "providers/celeris",
+                      "providers/fastino",
+                      "providers/liquid-ai",
+                      "providers/nace",
+                      "providers/rerank"
                     ]
                   },
                   {
@@ -2283,12 +2649,16 @@
                   {
                     "group": "Gateways and routers",
                     "pages": [
+                      "providers/architect-inference",
+                      "providers/bifrost",
                       "providers/claude-max-api-proxy",
                       "providers/clawrouter",
                       "providers/cloudflare-ai-gateway",
                       "providers/kilocode",
                       "providers/litellm",
+                      "providers/neon",
                       "providers/openrouter",
+                      "providers/requesty",
                       "providers/vercel-ai-gateway"
                     ]
                   },
@@ -2296,6 +2666,7 @@
                     "group": "Local runtimes",
                     "pages": [
                       "providers/ds4",
+                      "providers/llama",
                       "providers/llmman",
                       "providers/lmstudio",
                       "providers/ollama",
@@ -2313,6 +2684,7 @@
                           "providers/ollama/troubleshooting"
                         ]
                       },
+                      "providers/omlx",
                       "providers/sglang",
                       "providers/vllm"
                     ]
@@ -2474,6 +2846,7 @@
                     "group": "Health and diagnostics",
                     "pages": [
                       "gateway/health",
+                      "gateway/postgresql",
                       "gateway/doctor",
                       {
                         "group": "Doctor",
@@ -2521,6 +2894,7 @@
                   {
                     "group": "Scaling and operations",
                     "pages": [
+                      "gateway/postgresql",
                       "gateway/gateway-lock",
                       "gateway/background-process",
                       "gateway/restart-recovery",
@@ -2530,6 +2904,7 @@
                         "group": "Cloud Workers",
                         "pages": [
                           "gateway/cloud-workers/warm-images",
+                          "gateway/cloud-workers/environment-file",
                           "gateway/cloud-workers/per-project-default-profiles",
                           "gateway/cloud-workers/setup-and-bundle-installation",
                           "gateway/cloud-workers/verify-the-profile",
@@ -2642,8 +3017,7 @@
                   "gateway/remote",
                   "gateway/stable-https-url",
                   "gateway/tailscale",
-                  "gateway/cloudflare-access",
-                  "gateway/team-server"
+                  "gateway/cloudflare-access"
                 ]
               },
               {
@@ -2816,7 +3190,7 @@
                     "pages": [
                       "cli/agent",
                       "cli/agents",
-                      "cli/claws",
+                      "cli/templates",
                       "cli/infer",
                       "cli/memory",
                       "cli/models",
@@ -2841,6 +3215,7 @@
                       "cli/channels",
                       "cli/directory",
                       "cli/pairing",
+                      "cli/pair",
                       "cli/qr",
                       "cli/users",
                       "cli/voicecall"
@@ -2854,6 +3229,7 @@
                       "cli/cron",
                       "cli/connect",
                       "cli/devices",
+                      "cli/id",
                       "cli/node",
                       "cli/nodes",
                       "cli/sandbox",
@@ -3085,9 +3461,11 @@
                     "group": "Plugin SDK migration",
                     "pages": [
                       "plugins/sdk-migration/how-to-migrate",
+                      "plugins/sdk-migration/sqlite-async",
                       "plugins/sdk-migration/import-paths",
                       "plugins/sdk-migration/removed-surfaces",
                       "plugins/sdk-migration/talk",
+                      "plugins/sdk-migration/async-transcript-and-tts",
                       "plugins/sdk-migration/compatibility-policy",
                       "plugins/sdk-migration/removal-timeline"
                     ]
@@ -3160,7 +3538,6 @@
                       "reference/database-schemas/layout",
                       "reference/database-schemas/versioning",
                       "reference/database-schemas/personal-data",
-                      "reference/database-schemas/storage-changes",
                       "reference/database-schemas/agent-schema-history",
                       "reference/database-schemas/state-schema-history",
                       "reference/database-schemas/integrity-and-recovery"
@@ -3184,19 +3561,7 @@
                 "group": "Project and contributing",
                 "pages": [
                   "reference/credits",
-                  "reference/pull-request-review-flow",
-                  {
-                    "group": "Maintainer scripts",
-                    "pages": [
-                      "reference/scripts/pr-preparation",
-                      "reference/scripts/pr-tooling",
-                      "reference/scripts/remote-gates",
-                      "reference/scripts/github-transport",
-                      "reference/scripts/prior-ci",
-                      "reference/scripts/merge-admission",
-                      "reference/scripts/merge-recovery"
-                    ]
-                  }
+                  "reference/pull-request-review-flow"
                 ]
               }
             ]
@@ -3208,6 +3573,41 @@
                 "group": "Release notes",
                 "pages": [
                   "releases/index",
+                  "releases/2026.12.14",
+                  "releases/2026.12.13",
+                  "releases/2026.12.12",
+                  "releases/2026.12.11",
+                  "releases/2026.12.10",
+                  "releases/2026.12.9",
+                  "releases/2026.12.8",
+                  "releases/2026.12.7",
+                  "releases/2026.12.6",
+                  "releases/2026.12.5",
+                  "releases/2026.12.4",
+                  "releases/2026.12.3",
+                  "releases/2026.12.2",
+                  "releases/2026.12.1",
+                  "releases/2026.11.13",
+                  "releases/2026.11.12",
+                  "releases/2026.11.11",
+                  "releases/2026.11.10",
+                  "releases/2026.11.9",
+                  "releases/2026.11.8",
+                  "releases/2026.11.7",
+                  "releases/2026.11.6",
+                  "releases/2026.11.5",
+                  "releases/2026.11.4",
+                  "releases/2026.11.3",
+                  "releases/2026.11.2",
+                  "releases/2026.11.1",
+                  "releases/2026.10.10",
+                  "releases/2026.10.9",
+                  "releases/2026.10.8",
+                  "releases/2026.10.7",
+                  "releases/2026.10.6",
+                  "releases/2026.10.5",
+                  "releases/2026.10.4",
+                  "releases/2026.10.3",
                   "releases/2026.10.2",
                   "releases/2026.10.1",
                   "releases/2026.9.9",
@@ -3261,18 +3661,6 @@
               {
                 "group": "Testing and CI",
                 "pages": [
-                  "reference/test",
-                  {
-                    "group": "Tests",
-                    "pages": [
-                      "reference/test/local",
-                      "reference/test/lanes",
-                      "reference/test/docker",
-                      "reference/test/performance",
-                      "reference/test/runner-internals",
-                      "reference/test/remote-proof"
-                    ]
-                  },
                   "ci",
                   {
                     "group": "CI",
@@ -3323,31 +3711,6 @@
                     ]
                   },
                   "concepts/personal-agent-benchmark-pack",
-                  "help/testing",
-                  {
-                    "group": "Testing guide",
-                    "pages": [
-                      "help/testing/suites",
-                      "help/testing/live-workflows",
-                      "help/testing/docker",
-                      "help/testing/qa-runners",
-                      "help/testing/contracts",
-                      "help/testing/writing-tests"
-                    ]
-                  },
-                  "help/testing-updates-plugins",
-                  "help/testing-live",
-                  {
-                    "group": "Live testing guide",
-                    "pages": [
-                      "help/testing-live/quick-smokes",
-                      "help/testing-live/model-smoke",
-                      "help/testing-live/cli-backends",
-                      "help/testing-live/acp-and-codex",
-                      "help/testing-live/long-context-and-matrix",
-                      "help/testing-live/media-providers"
-                    ]
-                  },
                   "concepts/mantis",
                   "concepts/mantis-slack-desktop-runbook"
                 ]
@@ -3361,6 +3724,7 @@
                 "group": "Start here",
                 "pages": [
                   "help/index",
+                  "help/support",
                   "help/troubleshooting",
                   "help/debugging"
                 ]

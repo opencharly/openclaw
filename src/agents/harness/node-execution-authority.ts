@@ -1,7 +1,10 @@
 import { retainPreparedSessionEntryPredicate } from "../../config/sessions/session-accessor.sqlite-entry-cache-publication-state.js";
 import { resolveSqliteSessionKey } from "../../config/sessions/session-accessor.sqlite-scope.js";
+import {
+  captureSessionActorStorageOwner,
+  readCapturedSessionActorEntry,
+} from "../../config/sessions/session-actor-storage-binding.js";
 import { withSessionEntryReadOnlyInWorker } from "../../config/sessions/session-entry-read-runtime.js";
-import { captureIncognitoSessionSource } from "../../config/sessions/session-incognito-binding.js";
 import { SessionRowProjectionBinding } from "../../gateway/session-row-projection-binding.js";
 import { capturePluginLifecycleAuthority } from "../../plugins/registry-lifecycle.js";
 import { getActivePluginRegistry } from "../../plugins/runtime.js";
@@ -28,7 +31,6 @@ type SessionNodeAuthorities = {
   release?: () => void;
 };
 
-/** Full is admitted host authority, narrowed to one placement claim, never a request flag. */
 export async function createSessionNodeAuthorities(
   attempt: HostAttempt,
   pluginId: string,
@@ -42,7 +44,6 @@ export async function createSessionNodeAuthorities(
   const target = attempt.sessionTarget;
   const gatewayRegistry = getActivePluginRegistry();
   const registry = getPluginRuntimeGatewayRequestScope()?.pluginRegistry ?? gatewayRegistry;
-  // Prepared runs can own a separate registry; both it and the Gateway policy owner must stay live.
   const pluginOwners = [gatewayRegistry, registry].map((owner) => {
     const record = owner?.plugins.find((candidate) => candidate.id === pluginId);
     return owner && record
@@ -65,11 +66,10 @@ export async function createSessionNodeAuthorities(
     sessionKey: attempt.sessionKey,
     storePath: target.storePath,
   };
-  const source = captureIncognitoSessionSource(session);
-  const claim =
-    source && !("kind" in source)
-      ? source.actor.sessions.captureCurrent(session.sessionKey)
-      : undefined;
+  const source = captureSessionActorStorageOwner(session, {
+    assertCurrent: assertActive,
+    authorize() {},
+  });
   const readProjected = () => {
     const owner = context.sessionRowProjectionOwner;
     return owner instanceof SessionRowProjectionBinding
@@ -82,9 +82,7 @@ export async function createSessionNodeAuthorities(
   };
   const projected = source ? undefined : readProjected();
   let retained: ReturnType<typeof retainPreparedSessionEntryPredicate> | undefined;
-  let retainedFullPermission: ReturnType<typeof retainPreparedSessionEntryPredicate> | undefined;
   let sessionAllowed = false;
-  let fullPermissionAllowed = false;
   if (!source && !projected) {
     try {
       await withSessionEntryReadOnlyInWorker(session, assertActive, async (read, owner) => {
@@ -93,7 +91,6 @@ export async function createSessionNodeAuthorities(
         }
         const entry = read.value;
         sessionAllowed = entry?.sessionId === attempt.sessionId;
-        fullPermissionAllowed = entry?.permissionMode === "full";
         if (owner.source) {
           const predicate = {
             databaseIdentity: `file:${owner.source.databaseIdentity}`,
@@ -104,43 +101,24 @@ export async function createSessionNodeAuthorities(
             ...predicate,
             matches: (before, after) => before?.sessionId === after?.sessionId,
           });
-          if (admittedFull) {
-            retainedFullPermission = retainPreparedSessionEntryPredicate({
-              ...predicate,
-              matches: (before, after) => before?.permissionMode === after?.permissionMode,
-            });
-          }
         }
       });
     } catch (error) {
       retained?.release();
-      retainedFullPermission?.release();
       throw error;
     }
   }
   const assertRequestCurrent = (request: SessionNodeRequest) => {
     assertActive();
-    // Live facts can revoke the admitted permission, never create Full authority.
-    source?.admissionSignal?.throwIfAborted();
-    if (source && "kind" in source) {
-      source.assertCurrent();
-    }
-    claim?.assertCurrent();
-    const entry =
-      source && !("kind" in source)
-        ? source.actor.sessions.readMedia(session.sessionKey)
-        : projected
-          ? readProjected()?.entry
-          : undefined;
+    const entry = source
+      ? readCapturedSessionActorEntry(source, session.sessionKey)
+      : projected
+        ? readProjected()?.entry
+        : undefined;
     const currentSessionAllowed =
       source || projected
-        ? entry !== undefined &&
-          entry.sessionId === attempt.sessionId &&
-          (request.source !== "session-full" || entry.permissionMode === "full")
-        : sessionAllowed &&
-          retained?.isCurrent() &&
-          (request.source !== "session-full" ||
-            (fullPermissionAllowed && retainedFullPermission?.isCurrent()));
+        ? entry !== undefined && entry.sessionId === attempt.sessionId
+        : sessionAllowed && retained?.isCurrent();
     if (
       signal.aborted ||
       getActivePluginRegistry() !== gatewayRegistry ||
@@ -153,7 +131,7 @@ export async function createSessionNodeAuthorities(
       request.workspace.sessionKey !== attempt.sessionKey ||
       request.workspace.sessionId !== attempt.sessionId
     ) {
-      throw new Error("admitted node execution authority is no longer current");
+      throw new Error("The run or its session ended. Start a new turn to retry.");
     }
     assertPlacementCurrent({ ...request, runId: attempt.runId, agentId: session.agentId });
   };
@@ -173,7 +151,6 @@ export async function createSessionNodeAuthorities(
   return {
     release: () => {
       retained?.release();
-      retainedFullPermission?.release();
     },
     invokeWithSessionNodeAuthority,
     nodePlacementGrantAuthority: {

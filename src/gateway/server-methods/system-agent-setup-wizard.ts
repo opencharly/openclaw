@@ -1,15 +1,20 @@
-import { ErrorCodes, errorShape } from "../../../packages/gateway-protocol/src/index.js";
+import type { WizardPrompter } from "../../wizard/prompts.js";
 import { WizardSession } from "../../wizard/session.js";
 import {
+  isWizardSessionUnwatched,
+  keepWizardTerminalResult,
+  noteWizardReader,
+} from "../server-wizard-sessions.js";
+import {
   createAdmittedWizardSession,
-  respondSetupAdmissionBusy,
+  startGatewayWizard,
   whenAdmittedWizardSessionSettled,
 } from "./setup-admission.js";
 import {
   activateGatewaySetupInference,
   createSystemAgentGatewayRuntime,
 } from "./system-agent-execution.js";
-import type { GatewayRequestContext, RespondFn } from "./types.js";
+import type { GatewayRequestContext, GatewayRequestOptions } from "./types.js";
 
 type SetupActivation = Pick<
   Parameters<typeof activateGatewaySetupInference>[0],
@@ -21,53 +26,47 @@ type SetupActivation = Pick<
   | "apiKey"
   | "workspace"
   | "nativeSessionCatalogsEnabled"
+  | "selectModel"
+  | "requireUnconfiguredPrimary"
 >;
 type AuthWizardRequest = {
   ownerKey: string;
-  activation: SetupActivation;
   sessionId: string;
   pending: boolean;
   session: Promise<WizardSession | undefined>;
+  started?: WizardSession;
 };
 const authWizardRequests = new WeakMap<
   GatewayRequestContext["wizardSessions"],
   AuthWizardRequest
 >();
 
-async function createSetupActivationSession(
+export async function admitProviderSignIn(
   params: {
     sessionId: string;
-    ownerKey?: string;
-    assertCurrent?: () => void;
-    activation: SetupActivation;
+    ownerKey: string;
+    starter: GatewayRequestOptions["client"];
     context: GatewayRequestContext;
   },
   createSession: () => WizardSession,
+  assertCurrent: () => void,
 ): Promise<WizardSession | undefined> {
-  const { ownerKey, activation } = params;
-  if (!ownerKey || activation.kind !== "provider-auth") {
-    return createAdmittedWizardSession(createSession);
-  }
+  const { ownerKey } = params;
   const sessions = params.context.wizardSessions;
   const previous = authWizardRequests.get(sessions);
   if (
     previous &&
     (previous.pending ||
-      previous.ownerKey !== ownerKey ||
-      previous.activation.authChoice !== activation.authChoice ||
-      previous.activation.agentId !== activation.agentId ||
-      previous.activation.workspace !== activation.workspace ||
-      previous.activation.modelTarget !== activation.modelTarget ||
-      previous.activation.nativeSessionCatalogsEnabled !== activation.nativeSessionCatalogsEnabled)
+      (previous.ownerKey !== ownerKey &&
+        !(previous.started && isWizardSessionUnwatched(previous.started))))
   ) {
     return undefined;
   }
   if (previous) {
-    // Concurrent retries receive busy; one replacement owns cancellation and cleanup.
     previous.pending = true;
     try {
       const predecessor = await previous.session;
-      params.assertCurrent?.();
+      assertCurrent();
       if (predecessor) {
         if (predecessor.getStatus() === "running" && !predecessor.cancel()) {
           return undefined;
@@ -81,13 +80,9 @@ async function createSetupActivationSession(
   }
   const request: AuthWizardRequest = {
     ownerKey,
-    activation,
     sessionId: params.sessionId,
     pending: true,
-    session: createAdmittedWizardSession(() => {
-      params.assertCurrent?.();
-      return createSession();
-    }),
+    session: createAdmittedWizardSession(createSession),
   };
   authWizardRequests.set(sessions, request);
   const release = () => {
@@ -98,6 +93,9 @@ async function createSetupActivationSession(
   try {
     const session = await request.session;
     if (session) {
+      request.started = session;
+      noteWizardReader(session, params.starter);
+      keepWizardTerminalResult(session);
       void whenAdmittedWizardSessionSettled(session).then(release, release);
     } else {
       release();
@@ -111,80 +109,97 @@ async function createSetupActivationSession(
   }
 }
 
-export function rejectExistingSetupWizardSession(params: {
-  sessionId: string;
-  context: GatewayRequestContext;
-  respond: RespondFn;
-}): boolean {
-  const sessions = params.context.wizardSessions;
-  if (
-    !sessions.has(params.sessionId) &&
-    authWizardRequests.get(sessions)?.sessionId !== params.sessionId
-  ) {
-    return false;
-  }
-  params.respond(
-    false,
-    undefined,
-    errorShape(ErrorCodes.INVALID_REQUEST, "wizard session already exists"),
-  );
-  return true;
-}
-
 export async function startSetupActivationWizard(params: {
+  request: GatewayRequestOptions;
   sessionId: string;
   ownerKey?: string;
+  isLocalClient?: boolean;
   assertCurrent?: () => void;
   activation: SetupActivation;
-  isLocalClient?: boolean;
   timeoutMs: number;
-  context: GatewayRequestContext;
-  respond: RespondFn;
 }) {
-  if (rejectExistingSetupWizardSession(params)) {
-    return;
-  }
-  const session = await createSetupActivationSession(
-    params,
-    () =>
+  const { context, client } = params.request;
+  const { ownerKey } = params;
+  await startGatewayWizard({
+    request: params.request,
+    sessionId: params.sessionId,
+    assertCurrent: params.assertCurrent,
+    ...(ownerKey && params.activation.kind === "provider-auth"
+      ? {
+          admit: (create: () => WizardSession, assertCurrent: () => void) =>
+            admitProviderSignIn(
+              { sessionId: params.sessionId, ownerKey, starter: client, context },
+              create,
+              assertCurrent,
+            ),
+        }
+      : {}),
+    createSession: (assertCurrent) =>
       new WizardSession(
         async (prompter, signal, runnerSession) => {
-          const result = await activateGatewaySetupInference({
-            ...params.activation,
-            surface: "gateway",
-            isRemoteProviderAuth: params.isLocalClient !== true,
-            runtime: createSystemAgentGatewayRuntime(),
+          await runSetupActivation({
+            activation: params.activation,
+            isLocalClient: params.isLocalClient,
             prompter,
             signal,
-            isCancelled: () => signal.aborted,
-            beforePersistentEffect: () => runnerSession.lockCancellationForPreparation(),
-            onPreparationComplete: () => runnerSession.finishPreparation(),
-            onCommitStarted: () => runnerSession.lockCancellation(),
-          });
-          signal.throwIfAborted();
-          if (!result.ok) {
-            if (result.disposition === "rejected-before-promotion") {
-              runnerSession.setActivationRejection({
-                disposition: result.disposition,
-                status: result.status,
-              });
-            }
-            throw new Error(result.error);
-          }
-          runnerSession.setModelActivation({
-            modelRef: result.modelRef,
-            ...(result.modelTarget ? { modelTarget: result.modelTarget } : {}),
-            ...(result.gatewayRestartRequired ? { gatewayRestartRequired: true } : {}),
+            runnerSession,
+            assertCurrent,
           });
         },
         { timeoutMs: params.timeoutMs },
       ),
-  );
-  if (!session) {
-    respondSetupAdmissionBusy(params.respond);
-    return;
+  });
+}
+
+export async function runSetupActivation(params: {
+  activation: SetupActivation;
+  isLocalClient?: boolean;
+  prompter: WizardPrompter;
+  signal: AbortSignal;
+  runnerSession: WizardSession;
+  assertCurrent: () => void;
+}): Promise<string> {
+  const { prompter, signal, runnerSession, assertCurrent } = params;
+  const result = await activateGatewaySetupInference({
+    ...params.activation,
+    surface: "gateway",
+    isRemoteProviderAuth: params.isLocalClient !== true,
+    runtime: createSystemAgentGatewayRuntime(),
+    prompter,
+    signal,
+    isCancelled: () => signal.aborted,
+    assertCurrent,
+    beforePersistentEffect: () => {
+      assertCurrent();
+      runnerSession.lockCancellationForPreparation();
+    },
+    onPreparationComplete: () => {
+      assertCurrent();
+      runnerSession.finishPreparation();
+    },
+    onCommitStarted: () => {
+      assertCurrent();
+      runnerSession.lockCancellation();
+    },
+  });
+  signal.throwIfAborted();
+  if (!result.ok) {
+    if (result.disposition === "rejected-before-promotion") {
+      runnerSession.setActivationRejection(
+        {
+          disposition: result.disposition,
+          status: result.status,
+        },
+        result.activationRecovery,
+      );
+    }
+    throw new Error(result.error);
   }
-  params.context.wizardSessions.set(params.sessionId, session);
-  // Return ownership before any prompt so cancellation survives a lost start reply.
-  params.respond(true, { sessionId: params.sessionId, done: false, status: "running" }, undefined);
+  runnerSession.setModelActivation({
+    modelRef: result.modelRef,
+    ...(result.modelName ? { modelName: result.modelName } : {}),
+    ...(result.modelTarget ? { modelTarget: result.modelTarget } : {}),
+    ...(result.gatewayRestartRequired ? { gatewayRestartRequired: true } : {}),
+  });
+  return result.modelRef;
 }

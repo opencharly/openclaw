@@ -1,6 +1,8 @@
 import { SESSIONS_LIST_TRANSCRIPT_LIMIT } from "../../../../src/shared/session-list-limits.ts";
 import type { SessionsListResult } from "../../api/types.ts";
 import type { ApplicationContext } from "../../app/context.ts";
+import { gatewayPresentationScope } from "../../app/gateway-presentation-scope.ts";
+import { hasOperatorSelfReadAccess } from "../../app/operator-access.ts";
 import { t } from "../../i18n/index.ts";
 import { formatUiError } from "../format-error.ts";
 import { createGatewaySetSyncLifecycle } from "../gateway-set-sync-lifecycle.ts";
@@ -46,7 +48,6 @@ const emptySnapshot: RosterActivitySnapshot = {
 const stores = new WeakMap<SessionCapability, RosterActivityStore>();
 const ROSTER_SESSION_LIMIT = 300;
 
-/** Visible roster consumers share a capability-owned all-agent window and identity projection. */
 export function rosterActivityStore(context: RosterContext): RosterActivityStore {
   let store = stores.get(context.sessions);
   if (!store) {
@@ -62,8 +63,12 @@ class RosterActivityStore {
   private readonly observation: ReturnType<typeof createGatewaySetSyncLifecycle>;
   private binding: RosterBinding | null = null;
   private involvingMe = false;
+  private client: RosterContext["gateway"]["snapshot"]["client"];
+  private presentationKey: number;
 
   constructor(private readonly context: RosterContext) {
+    this.client = context.gateway.snapshot.client;
+    this.presentationKey = gatewayPresentationScope(context.gateway).key;
     let cleanups: Array<() => void> = [];
     this.observation = createGatewaySetSyncLifecycle(context.gateway, {
       sync: () => this.synchronize(),
@@ -109,9 +114,6 @@ class RosterActivityStore {
   private publish(snapshot: RosterActivitySnapshot) {
     this.current = snapshot;
     for (const listener of Array.from(this.listeners)) {
-      if (this.current !== snapshot) {
-        return;
-      }
       listener();
     }
   }
@@ -119,10 +121,11 @@ class RosterActivityStore {
   private project() {
     const binding = this.binding;
     if (!binding || !this.isCurrent(binding)) {
-      this.publish({ ...emptySnapshot, involvingMe: this.involvingMe });
+      this.publish({ ...this.current, loading: false });
       return;
     }
-    const { result, loading, error } = binding.snapshot;
+    const { loading, error } = binding.snapshot;
+    const result = binding.snapshot.result ?? this.current.result;
     this.publish({
       result,
       involvingMe: this.involvingMe,
@@ -136,8 +139,10 @@ class RosterActivityStore {
       subscriptionError: this.context.sessions.eventSubscriptionError,
       cards: agentRosterCards(
         this.context.agents.state.agentsList ?? undefined,
-        result?.sessions.filter((row) => row.archived !== true) ?? [],
+        result?.sessions ?? [],
         (id) => this.context.agentIdentity.get(id),
+        result?.agentActivity,
+        result?.activityExclusions?.keys(),
       ),
     });
   }
@@ -158,6 +163,20 @@ class RosterActivityStore {
     if (this.listeners.size === 0) {
       return;
     }
+    const client = this.context.gateway.snapshot.client;
+    const presentationKey = gatewayPresentationScope(this.context.gateway).key;
+    const accessLost =
+      this.context.gateway.snapshot.phase === "connected" &&
+      !hasOperatorSelfReadAccess(this.context.gateway.snapshot.hello?.auth ?? null);
+    if (client !== this.client || presentationKey !== this.presentationKey || accessLost) {
+      this.client = client;
+      this.presentationKey = presentationKey;
+      this.retire();
+      this.publish({ ...emptySnapshot, involvingMe: this.involvingMe });
+    }
+    if (accessLost) {
+      return;
+    }
     if (this.binding && !this.isCurrent(this.binding)) {
       this.retire();
     }
@@ -171,9 +190,10 @@ class RosterActivityStore {
         connection,
         query: {
           source: "agent-roster",
-          rowMode: "compact",
+          rowMode: "sidebar",
           includeDerivedTitles: true,
           includeLastMessage: true,
+          includeAgentActivity: true,
           archivedFilter: "all",
           involvingMe: this.involvingMe,
           excludeDock: true,
@@ -186,18 +206,12 @@ class RosterActivityStore {
         metadataError: null,
       };
       this.binding = binding;
-      // The capability owns one bounded window, including its enriched pages,
-      // mutation receipts, event reconciliation, and refresh pacing.
       binding.observation = this.context.sessions.observeList(binding.query, (snapshot) => {
         if (this.isCurrent(binding)) {
           binding.snapshot = snapshot;
           this.project();
         }
       });
-      if (!this.isCurrent(binding)) {
-        binding.observation.dispose();
-        return;
-      }
     }
     if (!this.binding.requested && this.visible()) {
       void this.refreshBinding(this.binding);
@@ -208,7 +222,7 @@ class RosterActivityStore {
     if (this.involvingMe !== involvingMe) {
       this.involvingMe = involvingMe;
       this.retire();
-      this.project();
+      this.publish({ ...emptySnapshot, involvingMe });
       this.synchronize();
     }
   }
@@ -220,6 +234,13 @@ class RosterActivityStore {
   refresh(): Promise<void> {
     this.synchronize();
     return this.binding && this.visible() ? this.refreshBinding(this.binding) : Promise.resolve();
+  }
+
+  wake() {
+    this.synchronize();
+    if (this.binding) {
+      this.context.sessions.wakeList(this.binding.query);
+    }
   }
 
   private refreshBinding(binding: RosterBinding): Promise<void> {
@@ -240,8 +261,6 @@ class RosterActivityStore {
           }
           return;
         }
-        // Membership has no dependency on agent display metadata. Keep its single
-        // managed window moving while names and avatars hydrate independently.
         const membership = (
           initial
             ? this.context.sessions.refreshList(binding.query)

@@ -1,25 +1,24 @@
 import { isDeepStrictEqual } from "node:util";
 import type { ApprovalChannelReviewer } from "../../packages/gateway-protocol/src/index.js";
-import { isConfiguredCommandOwner } from "../auto-reply/command-auth.js";
+import { prepareCommandOwnerAuthority } from "../auto-reply/command-owner-facts.js";
 import {
   getLoadedChannelPlugin,
   resolveChannelApprovalCapability,
 } from "../channels/plugins/index.js";
 import { resolveSessionStorePathCore } from "../config/sessions/paths.js";
-import { loadSessionEntryReadOnly } from "../config/sessions/session-accessor.js";
+import { captureMemoryExactSessionReader } from "../config/sessions/session-accessor.memory-exact-read.js";
 import { retainPreparedSessionEntryPredicate } from "../config/sessions/session-accessor.sqlite-entry-cache-publication-state.js";
 import { resolveSqliteSessionKey } from "../config/sessions/session-accessor.sqlite-scope.js";
-import { getSessionActorStorageBinding } from "../config/sessions/session-actor-storage-binding.js";
 import { withSessionEntryReadOnlyInWorker } from "../config/sessions/session-entry-read-runtime.js";
 import type { SessionEntry } from "../config/sessions/types.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { canChannelEnforcePluginReviewerPolicy } from "../infra/approval-channel-policy-support.js";
 import {
   doesApprovalRequestSelectChannelAccountFromDelivery,
-  type ApprovalRequestSessionDelivery,
   type ApprovalRequestLike,
+  type ApprovalRequestSessionDelivery,
 } from "../infra/approval-request-account-binding.js";
-import { isPluginApprovalRequest, type ChannelApprovalKind } from "../infra/approval-types.js";
+import { isApprovalRequestKind, type ChannelApprovalKind } from "../infra/approval-types.js";
 import { parseAgentSessionKey } from "../routing/session-key.js";
 
 type PreparedApprovalChannelCustody = {
@@ -62,20 +61,41 @@ export function prepareApprovalChannelCustody(params: {
   const authorizeActorAction =
     capability?.authorizeActorActionAsync ?? capability?.authorizeActorAction;
   const configCurrent = () =>
-    (!params.getCfg || params.getCfg() === params.cfg) &&
-    getLoadedChannelPlugin(channel) === plugin;
-  if (!authorizeActorAction) {
-    if (
-      params.approvalKind !== "system-agent" ||
-      !isConfiguredCommandOwner(params.cfg, { channel, accountId, senderId })
-    ) {
-      return null;
-    }
+    !authorizeActorAction ||
+    ((!params.getCfg || params.getCfg() === params.cfg) &&
+      getLoadedChannelPlugin(channel) === plugin);
+  if (!authorizeActorAction && params.approvalKind === "system-agent") {
+    const admitted = new Map<ApprovalRequestLike, boolean>();
+    let active = true;
     return {
       resolverId: `${channel}:${accountId}`,
-      authorizes: async () => configCurrent(),
-      isCurrent: configCurrent,
-      [Symbol.dispose]() {},
+      async authorizes(request) {
+        if (!active) {
+          return false;
+        }
+        const existing = admitted.get(request);
+        if (existing !== undefined) {
+          return existing;
+        }
+        params.assertCurrent?.();
+        const owner = await prepareCommandOwnerAuthority(params.cfg, {
+          channel,
+          accountId,
+          senderId,
+        });
+        params.assertCurrent?.();
+        const authorized =
+          active && Boolean(owner.source) && owner.isCurrent(params.cfg) && !owner.signal?.aborted;
+        admitted.set(request, authorized);
+        return authorized;
+      },
+      isCurrent(request) {
+        return active && admitted.get(request) === true;
+      },
+      [Symbol.dispose]() {
+        active = false;
+        admitted.clear();
+      },
     };
   }
   if (!plugin || !plugin.config.listAccountIds(params.cfg).includes(accountId)) {
@@ -104,18 +124,30 @@ export function prepareApprovalChannelCustody(params: {
         return active && configCurrent() && existing.authorized && existing.isCurrent();
       }
       assertCurrent();
-      const sessionKey = request.request.sessionKey?.trim();
+      if (!isApprovalRequestKind(request, params.approvalKind)) {
+        return false;
+      }
+      const sessionKey = request.request.sessionKey?.trim() ?? "";
       const agentId =
-        parseAgentSessionKey(sessionKey ?? "")?.agentId ?? request.request.agentId ?? "main";
+        parseAgentSessionKey(sessionKey)?.agentId ?? request.request.agentId ?? "main";
       let delivery: ApprovalRequestSessionDelivery | null = null;
       let isCurrent = () => true;
       let release = () => {};
-      const memory = sessionKey && getSessionActorStorageBinding({ sessionKey, agentId });
+      const memory =
+        sessionKey &&
+        captureMemoryExactSessionReader(
+          {
+            sessionKey,
+            agentId,
+            storePath: resolveSessionStorePathCore(params.cfg.session?.store, { agentId }),
+          },
+          assertCurrent,
+        );
       try {
         if (memory) {
-          const entry = memory.actor.snapshot(memory.authority)?.entry;
+          const entry = memory.read(sessionKey, "list");
           delivery = entry ?? null;
-          isCurrent = () => sameDelivery(entry, memory.actor.snapshot(memory.authority)?.entry);
+          isCurrent = () => sameDelivery(entry, memory.read(sessionKey, "list"));
         } else if (
           sessionKey &&
           (!request.request.turnSourceAccountId ||
@@ -143,44 +175,39 @@ export function prepareApprovalChannelCustody(params: {
               });
               isCurrent = retained.isCurrent;
               release = retained.release;
-            } else if (owner.kind === "native") {
-              // Native incognito retains its existing owner until the incognito cutover.
-              isCurrent = () => sameDelivery(read.value, loadSessionEntryReadOnly(scope));
-            } else if (owner.incognito) {
-              const binding = owner.incognito;
-              isCurrent = () => {
-                binding.admissionSignal?.throwIfAborted();
-                binding.actor.assertReadable();
-                return sameDelivery(read.value, binding.actor.sessions.readDelivery(sessionKey));
-              };
             }
           });
         }
-        const pluginRequest =
-          params.approvalKind === "plugin" && isPluginApprovalRequest(request)
-            ? request
-            : undefined;
         const accountIds = plugin.config.listAccountIds(params.cfg);
-        const eligibleAccountIds =
-          params.approvalKind === "plugin" && !pluginRequest
-            ? []
-            : (
-                await Promise.all(
-                  accountIds.map(async (candidateAccountId) => {
-                    const result = await authorizeActorAction({
-                      cfg: params.cfg,
-                      accountId: candidateAccountId,
-                      senderId,
-                      action: "approve",
-                      approvalKind: params.approvalKind,
-                      ...(pluginRequest ? { request: pluginRequest } : {}),
-                      sessionDelivery: delivery,
-                    });
-                    return result.authorized ? candidateAccountId : undefined;
-                  }),
-                )
-              ).filter((value): value is string => value !== undefined);
+        const eligibleAccountIds = (
+          await Promise.all(
+            accountIds.map(async (candidateAccountId) => {
+              if (!authorizeActorAction) {
+                const owner = await prepareCommandOwnerAuthority(params.cfg, {
+                  channel,
+                  accountId: candidateAccountId,
+                  senderId,
+                });
+                return owner.source && owner.isCurrent(params.cfg) && !owner.signal?.aborted
+                  ? candidateAccountId
+                  : undefined;
+              }
+              const result = await authorizeActorAction({
+                cfg: params.cfg,
+                accountId: candidateAccountId,
+                senderId,
+                action: "approve",
+                approvalKind: params.approvalKind,
+                request,
+                conversationId: params.reviewer.conversationId,
+                sessionDelivery: delivery,
+              });
+              return result.authorized ? candidateAccountId : undefined;
+            }),
+          )
+        ).filter((value): value is string => value !== undefined);
         assertCurrent();
+        // The Gateway commit guard owns request authority. Retain only delivery integrity here.
         const authorized =
           eligibleAccountIds.includes(accountId) &&
           doesApprovalRequestSelectChannelAccountFromDelivery(

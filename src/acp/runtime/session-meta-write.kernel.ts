@@ -1,6 +1,6 @@
-import type { DatabaseSync } from "node:sqlite";
 import { expectDefined } from "@openclaw/normalization-core/expect";
 import type { SessionAcpMeta } from "../../config/sessions/types.js";
+import type { EngineConnection } from "../../infra/sql-connection.js";
 import type { SessionRowFacts } from "../../sessions/session-row-changes.js";
 import {
   buildAcpDatabaseSessionKey,
@@ -14,7 +14,6 @@ import type { AcpSessionMutationCommit } from "./session-meta-write.types.js";
 export function bindAcpSessionIdentity(identity: SessionAcpMeta["identity"]) {
   return {
     identity_json: identity ? JSON.stringify(identity) : null,
-    // JavaScript trim uses the same 25 code points as the legacy SQLite resume expressions.
     resume_agent_session_id:
       typeof identity?.agentSessionId === "string" ? identity.agentSessionId.trim() : null,
     resume_acpx_session_id:
@@ -31,8 +30,6 @@ export function bindAcpSessionMeta(params: {
 }): AcpSessionRow {
   return {
     session_key: params.sessionKey,
-    // Kept in the existing column for schema neutrality. New rows prefer the
-    // lifecycle revision; pre-revision entries retain the session-id fence.
     session_id: params.lifecycleRevision ?? params.sessionId ?? null,
     backend: params.meta.backend,
     agent: params.meta.agent,
@@ -50,9 +47,8 @@ export function bindAcpSessionMeta(params: {
   };
 }
 
-/** Shared SQL policy for worker writes and the retained native owner. */
 export function applyAcpSessionMutation(
-  db: DatabaseSync,
+  db: EngineConnection,
   input: Omit<AcpSessionMutationCommit, "agentId" | "source" | "updatedAt"> & { agentId?: string },
 ): Extract<SessionRowFacts, { kind: "acp" }> {
   const initialKey = buildAcpDatabaseSessionKey(input.storageSessionKey, input.agentId);

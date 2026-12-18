@@ -4,6 +4,7 @@ import path from "node:path";
 import { tempWorkspace } from "@openclaw/fs-safe/temp";
 import { MAX_IMAGE_BYTES } from "@openclaw/media-core/constants";
 import {
+  buildPromptImageFailureNotice,
   detectAndLoadPromptImages,
   hydratePromptMediaMessages,
 } from "../../agents/embedded-agent-runner/run/images.js";
@@ -21,7 +22,12 @@ import { resolvePreferredOpenClawTmpDir } from "../../infra/tmp-openclaw-dir.js"
 import { logWarn } from "../../logger.js";
 import { readLocalMediaFile } from "../../media/local-media-access.js";
 import { getAgentScopedMediaLocalRoots } from "../../media/local-roots.js";
-import { readPersistedMediaFacts, type MediaFact } from "../../media/media-facts.js";
+import {
+  applyRunHydrationSuppression,
+  isImageMediaFact,
+  readPersistedMediaFacts,
+  type MediaFact,
+} from "../../media/media-facts.js";
 import { resolveMediaReferenceLocalPath } from "../../media/media-reference.js";
 import {
   ensureStagedInputDirectory,
@@ -30,7 +36,9 @@ import {
 } from "../../media/staged-inputs.js";
 import { MEDIA_MAX_BYTES } from "../../media/store.js";
 import { projectWorkerTextOrImageContent } from "../../worker/assistant-message-projection.js";
+import { DEVICE_FOLDER_ATTACHMENTS_UNSUPPORTED } from "../../worker/node-workspace-protocol.js";
 import { isWorkerTranscriptMessageFrameSafe } from "../../worker/transcript-message.js";
+import { chatVideoUploadLimit } from "../chat-attachment-policy.js";
 import type { WorkerSessionWorkspace } from "./session-workspace.js";
 import type { WorkerTunnelHandle } from "./tunnel-contract.js";
 const MAX_WORKER_ATTACHMENT_BYTES = 256 * 1024 * 1024;
@@ -42,7 +50,6 @@ function prepareInput(
   modelHasVision: boolean,
   imageFactIndexes?: readonly ImageFactIndex[],
 ) {
-  // Factless replay bypasses hydration, so gate its raw image parts here too.
   const parts = (
     typeof content === "string" ? [{ type: "text" as const, text: content }] : content
   ).filter((part) => modelHasVision || part.type !== "image");
@@ -54,14 +61,12 @@ function prepareInput(
     });
   return {
     parts,
-    // Hydration suppression controls model reinjection, not source-file access for tools.
     media,
     unownedImages,
     files: new Set<string>(),
   };
 }
 
-/** Prepare transient worker input; canonical media paths and transcript bytes stay on the Gateway. */
 export async function prepareWorkerTurnMedia(params: {
   turn: SessionPlacementTurnParams;
   history: AgentMessage[];
@@ -84,14 +89,15 @@ export async function prepareWorkerTurnMedia(params: {
     (await turn.userTurnTranscriptRecorder?.resolveMessage());
   assertCurrent();
   const recordedMedia = recorded ? readPersistedMediaFacts(recorded) : undefined;
-  const media = recordedMedia?.length ? recordedMedia : (turn.media ?? []);
+  const media = recordedMedia?.length
+    ? applyRunHydrationSuppression(recordedMedia, turn.media)
+    : (turn.media ?? []);
   const localWorkspace = params.workspace.kind === "local" ? params.workspace.path : undefined;
+  const deviceFolder = params.workspace.kind === "device-folder";
   const workspaceOnly = resolveEffectiveToolFsWorkspaceOnly({
     cfg: turn.config,
     agentId: turn.agentId,
   });
-  // Repository sessions have no Gateway workspace root. An empty allowlist
-  // still admits managed inbound media without exposing agent-scoped files.
   const localRoots = workspaceOnly
     ? localWorkspace
       ? [localWorkspace]
@@ -101,6 +107,15 @@ export async function prepareWorkerTurnMedia(params: {
         ...(localWorkspace ? [localWorkspace] : []),
       ];
   const modelHasVision = turn.modelHasVision === true;
+  if (
+    deviceFolder &&
+    (media.some(
+      (fact) => resolveMediaFactLocalRef(fact) && !(modelHasVision && isImageMediaFact(fact)),
+    ) ||
+      (!modelHasVision && (turn.images?.length ?? 0) > 0))
+  ) {
+    throw new Error(DEVICE_FOLDER_ATTACHMENTS_UNSUPPORTED);
+  }
   const mediaOptions = {
     workspaceDir: localWorkspace ?? params.remoteWorkspaceDir,
     model: { input: modelHasVision ? ["text", "image"] : ["text"] },
@@ -110,14 +125,19 @@ export async function prepareWorkerTurnMedia(params: {
   };
   const currentImages = await detectAndLoadPromptImages({
     ...mediaOptions,
-    prompt: turn.prompt,
+    prompt: deviceFolder ? "" : turn.prompt,
     existingImages: turn.images,
     imageOrder: turn.imageOrder,
     media,
     mediaImageLayout: recorded ? readPersistedMediaImageLayout(recorded) : undefined,
   });
   assertCurrent();
-  if (currentImages.failedMediaCount) {
+  const undecodableImages =
+    currentImages.failedMediaReasons?.length &&
+    currentImages.failedMediaReasons.every((reason) => reason === "image processing failed")
+      ? currentImages.failedMediaCount
+      : 0;
+  if (currentImages.failedMediaCount && !undecodableImages) {
     throw new Error(
       `Cloud worker could not load ${currentImages.failedMediaCount} image attachment(s); resend the attachment and retry.`,
     );
@@ -126,7 +146,13 @@ export async function prepareWorkerTurnMedia(params: {
   assertCurrent();
 
   const current = prepareInput(
-    [{ type: "text", text: turn.prompt }, ...currentImages.images],
+    [
+      { type: "text", text: turn.prompt },
+      ...currentImages.images,
+      ...(undecodableImages
+        ? [{ type: "text" as const, text: buildPromptImageFailureNotice(undecodableImages) }]
+        : []),
+    ],
     media,
     modelHasVision,
     currentImages.imageFactIndexes,
@@ -149,7 +175,6 @@ export async function prepareWorkerTurnMedia(params: {
     ),
   );
   const inputs = [current, ...replay.values()];
-  // Stable names preserve edits; the same projection is used for first input and replay.
   const projectedPaths = new Map<string, string>();
   let staging: Awaited<ReturnType<typeof tempWorkspace>> | undefined;
   try {
@@ -183,7 +208,7 @@ export async function prepareWorkerTurnMedia(params: {
       stagedPaths.add(remotePath);
       return remotePath;
     };
-    for (const input of inputs) {
+    for (const input of deviceFolder ? [] : inputs) {
       for (const fact of input.media) {
         const ref = resolveMediaFactLocalRef(fact);
         if (!ref) {
@@ -200,19 +225,22 @@ export async function prepareWorkerTurnMedia(params: {
             );
             assertCurrent();
             data = await readLocalMediaFile(source, localRoots, {
-              maxBytes: Math.max(MAX_IMAGE_BYTES, MEDIA_MAX_BYTES),
+              maxBytes: Math.max(
+                MAX_IMAGE_BYTES,
+                MEDIA_MAX_BYTES,
+                fact.contentType?.startsWith("video/")
+                  ? chatVideoUploadLimit(turn.config ?? {})
+                  : 0,
+              ),
             });
           } catch (error) {
             assertCurrent();
             if (input === current) {
               throw error;
             }
-            // Retention can expire replay sources; only current input requires availability.
-            // Keep authority checks and staging/transfer failures outside this omission policy.
             logWarn("worker-media: Omitted an unavailable historical attachment source");
             continue;
           }
-          assertCurrent();
           const identity = createHash("sha256").update(source).digest("hex");
           remotePath = await stageFile(data, identity, path.basename(source));
           for (const alias of [ref.raw, ref.resolved, source, fact.path, fact.url]) {
@@ -254,7 +282,6 @@ export async function prepareWorkerTurnMedia(params: {
     return projected;
   };
   const projectInput = (input: ReturnType<typeof prepareInput>) => {
-    // Gateway bookkeeping is not part of the closed worker content contract.
     const parts = input.parts.map(projectWorkerTextOrImageContent);
     for (const part of parts) {
       if (part.type === "text") {

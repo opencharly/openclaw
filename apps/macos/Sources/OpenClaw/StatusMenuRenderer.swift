@@ -197,7 +197,11 @@ final class StatusMenuRenderer: NSObject {
         switch content.kind {
         case .header:
             Self.configureHostedView(
-                item, rootView: StatusMenuHeaderView(state: self.state, isSleeping: self.isSleeping))
+                item,
+                rootView: StatusMenuHeaderView(
+                    state: self.state,
+                    isSleeping: self.isSleeping,
+                    onCheckForUpdates: self.onInstallUpdate))
         case let .session(row):
             StatusMenuSessions.shared.configureSessionItem(item, row: row)
         case let .approval(request):
@@ -255,8 +259,12 @@ final class StatusMenuRenderer: NSObject {
 
     private func configureAction(_ item: NSMenuItem, action: StatusMenuDescriptor.Action) {
         let (title, symbol) = switch action {
+        case .openClawIDSignIn:
+            (String(localized: "Sign in with OpenClaw ID…"), "person.crop.circle")
+        case .openClawIDSignInAgain:
+            (String(localized: "Sign In to Reconnect…"), "person.crop.circle.badge.exclamationmark")
         case .dashboard:
-            (String(localized: "Open Dashboard"), "gauge")
+            (String(localized: "Open OpenClaw"), "gauge")
         case .quickChat:
             (String(localized: "Quick Chat"), "text.bubble")
         case .talkMode:
@@ -269,6 +277,8 @@ final class StatusMenuRenderer: NSObject {
             (String(localized: "Settings…"), "gearshape")
         case .connection:
             (String(localized: "Connection…"), "point.3.connected.trianglepath.dotted")
+        case .localGatewayCredentialHelp:
+            (ControlChannel.tokenHelpTitle, "questionmark.circle")
         case .debug:
             (String(localized: "Debug"), "ladybug")
         case .about:
@@ -278,8 +288,11 @@ final class StatusMenuRenderer: NSObject {
         }
 
         self.configureNative(item, title: title, symbol: symbol, action: #selector(self.performAction(_:)))
-        item.isEnabled = action != .talkMode || voiceWakeSupported
         item.keyEquivalent = ""
+        if action == .dashboard {
+            item.isEnabled = self.state.connectionMode != .unconfigured ||
+                !DashboardManager.shared.gatewayEntries.isEmpty
+        }
 
         switch action {
         case .settings, .quit:
@@ -313,6 +326,21 @@ final class StatusMenuRenderer: NSObject {
         else { return }
 
         switch action {
+        case .openClawIDSignIn:
+            MacOpenClawIDSignInPresenter.shared.present()
+        case .openClawIDSignInAgain:
+            Task { @MainActor in
+                do {
+                    try await MacOpenClawIDDeviceStore.shared.signInAgain()
+                } catch {
+                    guard let message = MacOpenClawIDConnectionIssue.signInFailure(error) else { return }
+                    let alert = NSAlert()
+                    alert.messageText = String(localized: "Couldn’t Sign In")
+                    alert.informativeText = message
+                    alert.alertStyle = .warning
+                    AppActivation.shared.presentAlert(alert)
+                }
+            }
         case .dashboard:
             AppNavigationActions.openDashboard()
         case .quickChat:
@@ -325,6 +353,8 @@ final class StatusMenuRenderer: NSObject {
             AppNavigationActions.openSettings()
         case .connection:
             AppNavigationActions.openConnection()
+        case .localGatewayCredentialHelp:
+            AppActivation.shared.open(ControlChannel.tokenHelpURL)
         case .about:
             AppNavigationActions.openAbout()
         case .quit:
@@ -546,8 +576,8 @@ final class StatusMenuRenderer: NSObject {
         case .sent:
             alert.informativeText = String(localized: "The notification request was queued.")
             alert.alertStyle = .informational
-        case let .error(message):
-            alert.informativeText = message
+        case let .error(failure):
+            alert.informativeText = failure.message
             alert.alertStyle = .warning
         }
         AppActivation.shared.presentAlert(alert)

@@ -2,30 +2,22 @@ import { isPromiseLike } from "@openclaw/normalization-core/promise-like";
 import type { DatabaseFileIdentity } from "../../infra/sqlite-worker-identity.js";
 import type { UserTurnTranscriptAdmissionReceipt } from "../../sessions/user-turn-transcript.types.js";
 import { isSameOpenClawAgentDatabasePath } from "../../state/openclaw-agent-db.paths.js";
-import { runOpenClawAgentWriteAdmission } from "../../state/openclaw-agent-write-admission.js";
-import { readSessionTranscriptModelContext } from "./session-accessor.sqlite-model-context.js";
 import type { SessionTranscriptRuntimeTarget } from "./session-accessor.types.js";
+import { captureSessionActorTranscriptRead } from "./session-actor-transcript-read.js";
 import type {
+  SessionModelContextForkRead,
   SessionModelContextLimits,
   SessionTranscriptModelContext,
 } from "./session-history-read.types.js";
-import {
-  captureIncognitoSessionHistoryBinding,
-  captureIncognitoSessionSource,
-} from "./session-incognito-binding.js";
-import {
-  prepareIncognitoSessionHistoryRead,
-  type IncognitoSessionHistoryBinding,
-} from "./session-incognito-history-read.js";
 import {
   readSessionTranscriptAnchorsAsync,
   readSessionTranscriptAnchorsFromSource,
 } from "./session-transcript-anchor-read.js";
 import type { SessionTranscriptAnchorFacts } from "./session-transcript-anchor-read.types.js";
 import type { SessionTranscriptContextVersion } from "./session-transcript-context-version.types.js";
+import { readSessionTranscriptCohort } from "./session-transcript-read-cohort.js";
 import {
   resolveSessionTranscriptReadFence,
-  withSessionContextAdmission,
   SessionTranscriptReadFenceError,
 } from "./session-transcript-read-fence.js";
 import {
@@ -33,9 +25,11 @@ import {
   type SessionTranscriptWorkerReadSource,
 } from "./session-transcript-read-source.js";
 import { readSessionTranscriptModelContextInWorker } from "./session-transcript-read-worker-runtime.js";
-import { targetDiscoveryLane } from "./session-transcript-worker-resources.js";
+import { sessionStoreLane } from "./session-transcript-worker-resources.js";
 import {
   sameTranscriptEntryAnchor,
+  snapshotTranscriptEntryAnchor,
+  snapshotTranscriptTurnAdmission,
   type TranscriptEntryAnchor,
 } from "./transcript-entry-anchor.js";
 import { getOwnedSessionTranscriptReader } from "./transcript-write-context.js";
@@ -43,7 +37,6 @@ import { getOwnedSessionTranscriptReader } from "./transcript-write-context.js";
 export type SessionTranscriptContextProjectionSource = {
   target: SessionTranscriptRuntimeTarget;
   admission?: UserTurnTranscriptAdmissionReceipt;
-  /** Presence pins a durable source; undefined identity means the captured file was absent. */
   physicalSource?: { expectedIdentity: DatabaseFileIdentity | undefined };
 };
 
@@ -51,7 +44,6 @@ function assertCurrentInputAnchor(
   admission: UserTurnTranscriptAdmissionReceipt,
   current: TranscriptEntryAnchor | undefined,
 ): void {
-  // The retained reader may use an alias of the admission owner's physical store.
   const admittedCurrent =
     current &&
     current.storePath !== admission.storePath &&
@@ -63,7 +55,6 @@ function assertCurrentInputAnchor(
   }
 }
 
-/** Keep a worker's bounded projection attached to its physical source until final acceptance. */
 export async function readSessionTranscriptContextProjectionAsync<T>(
   target: SessionTranscriptRuntimeTarget,
   project: (
@@ -73,31 +64,15 @@ export async function readSessionTranscriptContextProjectionAsync<T>(
 ): Promise<T> {
   const captured = { ...target };
   const admission = resolveSessionTranscriptReadFence(captured);
-  const capturedAdmission = admission && structuredClone(admission);
+  const capturedAdmission = admission && snapshotTranscriptTurnAdmission(admission);
+  const memory = captureSessionActorTranscriptRead(captured, signal);
+  if (memory) {
+    const result = await project({ target: memory.target, admission: capturedAdmission });
+    memory.assertCurrent();
+    return result.value;
+  }
   return withSessionTranscriptReadSource(
     captured,
-    async (scope) => {
-      const result = await project({
-        target: { ...captured, ...scope },
-        admission: capturedAdmission,
-      });
-      let accepted = false;
-      await readSessionTranscriptAnchorsAsync(
-        { ...scope, sessionKey: captured.sessionKey },
-        {
-          entryIds: [],
-          contextValidation: { version: result.version, admission: capturedAdmission },
-        },
-        signal,
-        (facts) => {
-          accepted = facts.contextValidated === true || (!result.version && !capturedAdmission);
-        },
-      );
-      if (!accepted) {
-        throw new SessionTranscriptReadFenceError("Session transcript changed during context read");
-      }
-      return result.value;
-    },
     async (source) => {
       const scope = { ...source.scope, sessionKey: captured.sessionKey };
       const result = await project({
@@ -128,11 +103,10 @@ export async function readSessionTranscriptContextProjectionAsync<T>(
       return result.value;
     },
     signal,
-    targetDiscoveryLane,
+    sessionStoreLane,
   );
 }
 
-/** Accept consumed results while the original writer FIFO and native witness remain current. */
 export function readSessionTranscriptModelContextAsync<T>(
   target: SessionTranscriptRuntimeTarget,
   consume: (context: SessionTranscriptModelContext) => T,
@@ -140,26 +114,28 @@ export function readSessionTranscriptModelContextAsync<T>(
   signal?: AbortSignal,
   through?: TranscriptEntryAnchor,
   limits?: SessionModelContextLimits,
-  suppliedIncognito?: IncognitoSessionHistoryBinding,
   consumeSynchronously = false,
+  forkRead?: SessionModelContextForkRead,
 ): Promise<T> {
   const capturedTarget = { ...target };
-  const capturedAdmission = admission ? structuredClone(admission) : undefined;
-  const capturedThrough = through ? structuredClone(through) : undefined;
+  const capturedAdmission = admission ? snapshotTranscriptTurnAdmission(admission) : undefined;
+  const capturedThrough = through ? snapshotTranscriptEntryAnchor(through) : undefined;
   const capturedLimits = limits ? { ...limits } : undefined;
   const accept = async (
     scope: SessionTranscriptRuntimeTarget,
     context: SessionTranscriptModelContext,
     assertCurrent: () => void,
-    binding?: IncognitoSessionHistoryBinding,
     contextAdmission = capturedAdmission,
     source?: SessionTranscriptWorkerReadSource,
   ): Promise<T> => {
-    const contextValidation = structuredClone({
-      version: context.version,
+    const version = context.version;
+    const contextValidation = {
+      version: version
+        ? { generation: version.generation, rawSeq: version.rawSeq, updatedAt: version.updatedAt }
+        : undefined,
       admission: contextAdmission,
       through: capturedThrough,
-    });
+    };
     const admissionAnchor = source ? contextAdmission : undefined;
     const sharesThroughAnchor =
       admissionAnchor && capturedThrough?.entryId === admissionAnchor.entryId;
@@ -200,10 +176,9 @@ export function readSessionTranscriptModelContextAsync<T>(
           onRead,
         );
       } else {
-        await readSessionTranscriptAnchorsAsync(scope, selection, signal, onRead, binding);
+        await readSessionTranscriptAnchorsAsync(scope, selection, signal, onRead);
       }
     } catch (error) {
-      // Reader cleanup still joins any write-capable consumer it already started.
       if (consumed) {
         await consumed.value.catch(() => undefined);
       }
@@ -212,71 +187,36 @@ export function readSessionTranscriptModelContextAsync<T>(
     if (!consumed) {
       throw new SessionTranscriptReadFenceError("Session transcript changed during context read");
     }
-    // The consumer owns its effects. Transcript changes after this snapshot are best effort.
     return await consumed.value;
   };
-  const source = suppliedIncognito ? undefined : captureIncognitoSessionSource(target);
-  if (source && "kind" in source) {
-    signal?.throwIfAborted();
-    if (capturedAdmission || capturedThrough) {
+  const memory = captureSessionActorTranscriptRead(target, signal);
+  if (memory) {
+    if (memory.missing && (capturedAdmission || capturedThrough)) {
       return Promise.reject(
         new SessionTranscriptReadFenceError("Session transcript is unavailable"),
       );
     }
-    return Promise.resolve(consume({ events: [] })).then((result) => {
-      signal?.throwIfAborted();
-      source.assertCurrent();
-      return result;
+    const context = memory.missing
+      ? Promise.resolve({ events: [] } satisfies SessionTranscriptModelContext)
+      : memory.read("session.history.context", {
+          ...(capturedAdmission ? { admission: capturedAdmission } : {}),
+          through: capturedThrough,
+          limits: capturedLimits,
+        });
+    return context.then(async (value) => {
+      memory.assertCurrent();
+      const result = consume(value);
+      if (consumeSynchronously && isPromiseLike(result)) {
+        void Promise.resolve(result).catch(() => {});
+        throw new Error("Prepared model-context consumers must remain synchronous");
+      }
+      const consumed = await result;
+      memory.assertCurrent();
+      return consumed;
     });
-  }
-  const incognito = suppliedIncognito ?? captureIncognitoSessionHistoryBinding(target);
-  if (incognito) {
-    const prepared = prepareIncognitoSessionHistoryRead(incognito, target, signal);
-    const contextAdmission = capturedAdmission ?? prepared.target.admission;
-    return prepared.actor.sessions
-      .withSharedState(async () => {
-        const context = await prepared.actor.sessions.history(
-          prepared.authority,
-          {
-            type: "session.history.context",
-            input: {
-              ...prepared.target,
-              admission: contextAdmission,
-              through: capturedThrough,
-              limits: capturedLimits,
-            },
-          },
-          signal,
-        );
-        return accept(
-          capturedTarget,
-          context,
-          prepared.authority.assertCurrent,
-          prepared,
-          contextAdmission,
-        );
-      })
-      .then((result) => {
-        prepared.authority.assertCurrent();
-        if (prepared.actor.sessions.readSharing(prepared.target.sessionKey)?.entry) {
-          prepared.actor.sessions
-            .captureCurrent(prepared.target.sessionKey)
-            .authorize(prepared.authority, "commit");
-        }
-        return result;
-      });
   }
   return withSessionTranscriptReadSource(
     capturedTarget,
-    async (scope) => {
-      // Capture incognito synchronously, then revalidate after the public async boundary.
-      const context = await Promise.resolve(
-        withSessionContextAdmission(capturedTarget, capturedAdmission, () =>
-          readSessionTranscriptModelContext(scope, capturedThrough, capturedLimits),
-        ),
-      );
-      return accept(capturedTarget, context, () => signal?.throwIfAborted());
-    },
     async (readSource) => {
       const { scope, expectedIdentity, assertCurrent } = readSource;
       const captured = { ...scope, sessionKey: capturedTarget.sessionKey };
@@ -286,40 +226,31 @@ export function readSessionTranscriptModelContextAsync<T>(
         capturedLimits &&
         getOwnedSessionTranscriptReader(captured);
       if (selected) {
-        const { captureSessionEntryNativeMutationWitness } =
-          await import("./session-entry-read-ordered.js");
-        assertCurrent();
-        const database = selected.database;
-        return runOpenClawAgentWriteAdmission(
-          database,
-          async (_identity, assertOwner) => {
-            assertCurrent();
-            const assertNative = captureSessionEntryNativeMutationWitness([database]);
-            const context = await readSessionTranscriptModelContextInWorker(
+        return readSessionTranscriptCohort(
+          { ...selected.database, expectedIdentity: selected.identity },
+          captured,
+          () =>
+            readSessionTranscriptModelContextInWorker(
               captured,
               capturedAdmission,
               signal,
               capturedThrough,
               capturedLimits,
               expectedIdentity,
-            );
-            signal?.throwIfAborted();
-            assertOwner();
-            assertCurrent();
-            assertNative();
+              forkRead,
+            ),
+          (context) => {
             const value = consume(context);
             if (isPromiseLike(value)) {
               void Promise.resolve(value).catch(() => {});
               throw new Error("Prepared model-context consumers must remain synchronous");
             }
-            assertOwner();
             assertCurrent();
-            assertNative();
             return value;
           },
-          true,
-          undefined,
+          assertCurrent,
           signal,
+          "history.model-context",
         );
       }
       const context = await readSessionTranscriptModelContextInWorker(
@@ -329,13 +260,13 @@ export function readSessionTranscriptModelContextAsync<T>(
         capturedThrough,
         capturedLimits,
         expectedIdentity,
+        forkRead,
       );
       assertCurrent();
       return accept(
         captured,
         context,
         assertCurrent,
-        undefined,
         capturedAdmission,
         capturedAdmission || capturedThrough ? readSource : undefined,
       );

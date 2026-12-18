@@ -1,4 +1,3 @@
-import type { DatabaseSync } from "node:sqlite";
 import { sql } from "kysely";
 import {
   readClosedTranscriptTurnInDatabase,
@@ -10,11 +9,11 @@ import {
   executeSqliteQueryTakeFirstSync,
   getNodeSqliteKysely,
 } from "../../infra/kysely-sync.js";
+import type { EngineConnection } from "../../infra/sql-connection.js";
 import type { SqliteWorkerCommand } from "../../infra/sqlite-worker-contract.js";
 import { ensureContextEngineTurnOutboxSchema } from "../../state/openclaw-agent-context-engine-turn-outbox-schema.js";
 import type { OpenClawAgentDatabase } from "../../state/openclaw-agent-db-contract.js";
 import type { DB as OpenClawAgentDatabaseSchema } from "../../state/openclaw-agent-db.generated.js";
-import { deriveContextEngineTurnOutboxState } from "./context-engine-turn-outbox-state.js";
 import {
   isRetryableContextEngineTurnReadFailure,
   type AcceptedContextEngineTurnOutboxPayload,
@@ -23,7 +22,6 @@ import {
   type ContextEngineTurnOutboxPayload,
   type ContextEngineTurnOutboxWorkerOperations,
   type ContextEngineTurnReadFailureKind,
-  type PendingContextEngineTurn,
   type ReadyContextEngineTurnOutboxPayload,
 } from "./context-engine-turn-outbox.js";
 
@@ -32,7 +30,6 @@ type ContextEngineTurnOutboxDatabase = Pick<
   "context_engine_turn_outbox"
 >;
 
-/** Outbox kernels need only the connection; workers pass their borrowed one. */
 type ContextEngineTurnOutboxConnection = Pick<OpenClawAgentDatabase, "db">;
 
 type OutboxKernelParams<Type extends keyof ContextEngineTurnOutboxWorkerOperations> =
@@ -43,17 +40,7 @@ type OutboxKernelParams<Type extends keyof ContextEngineTurnOutboxWorkerOperatio
 const RECOVERED_TURN_MAX_EVENTS = 20_000;
 const RECOVERED_TURN_MAX_BYTES = 8 * 1024 * 1024;
 
-function outboxEnqueueSequence() {
-  return /* kysely-allow-raw: SQLite's implicit rowid is the durable enqueue sequence for this table. */ sql<number>`context_engine_turn_outbox.rowid`;
-}
-
-function oldestOutboxEnqueueSequence() {
-  return /* kysely-allow-raw: Aggregate the closed implicit-rowid expression used for enqueue order. */ sql<number>`MIN(context_engine_turn_outbox.rowid)`;
-}
-
 function outboxPayloadRequiresAdvancement() {
-  // Blocked rows are terminal audit evidence, not retryable work. Keep them
-  // inspectable without letting them hold later same-session turns behind them.
   return /* kysely-allow-raw: NULL and unknown payload states retain their existing retry eligibility. */ sql<boolean>`context_engine_turn_outbox.payload_state IS DISTINCT FROM 'blocked'`;
 }
 
@@ -87,7 +74,7 @@ function writeContextEngineTurnOutboxPayload(
       ? params.payload.admission
       : params.payload.boundary.admission;
   const advancementKey = admission.logicalTurnId;
-  const payloadJson = JSON.stringify(params.payload);
+  let payloadJson = JSON.stringify(params.payload);
   const existing = executeSqliteQueryTakeFirstSync(
     params.database.db,
     db
@@ -108,6 +95,12 @@ function writeContextEngineTurnOutboxPayload(
         existingPayload.boundary.admission.entryId === admission.entryId &&
         existingPayload.boundary.terminal.entryId === params.payload.boundary.terminal.entryId);
     if (transitionMatches) {
+      if (params.payload.state === "ready" && existingPayload.state === "accepted") {
+        payloadJson = JSON.stringify({
+          ...params.payload,
+          operatorSource: existingPayload.operatorSource,
+        });
+      }
       executeSqliteQuerySync(
         params.database.db,
         db
@@ -117,7 +110,7 @@ function writeContextEngineTurnOutboxPayload(
             last_attempt_at: null,
             last_error: null,
             payload_json: payloadJson,
-            payload_state: deriveContextEngineTurnOutboxState(params.payload),
+            payload_state: params.payload.state,
           })
           .where("advancement_key", "=", advancementKey),
       );
@@ -138,7 +131,7 @@ function writeContextEngineTurnOutboxPayload(
         owner_plugin_id: params.ownerPluginId ?? null,
         session_id: admission.sessionId,
         payload_json: payloadJson,
-        payload_state: deriveContextEngineTurnOutboxState(params.payload),
+        payload_state: params.payload.state,
         created_at: Date.now(),
         last_attempt_at: null,
         last_error: null,
@@ -152,7 +145,6 @@ export function enqueueContextEngineTurnIntent(params: OutboxKernelParams<"enque
     ...params,
     payload: {
       admission: params.admission,
-      isHeartbeat: params.isHeartbeat,
       state: "admitted",
     },
   });
@@ -163,9 +155,9 @@ export function acceptContextEngineTurnIntent(params: OutboxKernelParams<"accept
     ...params,
     payload: {
       boundary: params.boundary,
-      isHeartbeat: params.isHeartbeat,
       state: "accepted",
       runtimeContext: params.runtimeContext,
+      operatorSource: params.operatorSource,
     },
   });
 }
@@ -187,7 +179,6 @@ function blockContextEngineTurnIntent(
     boundary: TranscriptTurnBoundary;
     database: ContextEngineTurnOutboxConnection;
     failure: BlockedContextEngineTurnOutboxPayload["failure"];
-    isHeartbeat: boolean;
   },
 ): void {
   writeContextEngineTurnOutboxPayload({
@@ -195,7 +186,6 @@ function blockContextEngineTurnIntent(
     payload: {
       boundary: params.boundary,
       failure: params.failure,
-      isHeartbeat: params.isHeartbeat,
       state: "blocked",
     },
   });
@@ -209,22 +199,15 @@ function discardContextEngineTurnIntent(params: OutboxKernelParams<"discardInten
       .deleteFrom("context_engine_turn_outbox")
       .where("advancement_key", "=", params.admission.logicalTurnId)
       .where("engine_id", "=", params.engineId)
-      // Accepted work remains recoverable when publication or acknowledgment fails.
       .where("payload_state", "=", "admitted")
       .where("owner_plugin_id", params.ownerPluginId ? "=" : "is", params.ownerPluginId ?? null),
   );
   return result.numAffectedRows !== undefined && result.numAffectedRows > 0n;
 }
 
-/**
- * Reads an accepted turn's bounded range and publishes it as ready or blocked.
- * The acceptance commits first in its own transaction, so a failed read or
- * publication leaves the turn accepted and the next recovery advances it.
- */
 function publishClosedContextEngineTurn(
   params: OutboxKernelParams<"publishClosedTurn">,
 ): ClosedTranscriptTurnReadResult["kind"] {
-  // Recovery can replay this publication; the engine owns logical-turn idempotency.
   return advanceAcceptedContextEngineTurn(params, params, params);
 }
 
@@ -247,7 +230,6 @@ function advanceAcceptedContextEngineTurn(
         database: owner.database,
         engineId: owner.engineId,
         failure: closedTurn.kind,
-        isHeartbeat: payload.isHeartbeat,
         ownerPluginId: owner.ownerPluginId,
       });
     }
@@ -259,9 +241,9 @@ function advanceAcceptedContextEngineTurn(
     ownerPluginId: owner.ownerPluginId,
     payload: {
       boundary: payload.boundary,
-      isHeartbeat: payload.isHeartbeat,
       messages: closedTurn.messages,
       runtimeContext: payload.runtimeContext,
+      operatorSource: payload.operatorSource,
     },
   });
   return closedTurn.kind;
@@ -279,28 +261,35 @@ export function recoverContextEngineTurnOutbox(params: {
     params.database.db,
     db
       .selectFrom("context_engine_turn_outbox")
-      .select(["advancement_key", "payload_json"])
+      .select((eb) => [
+        "advancement_key",
+        eb
+          .case()
+          .when("payload_state", "=", "ready")
+          .then(null)
+          .else(eb.ref("payload_json"))
+          .end()
+          .as("payload_json"),
+      ])
       .where("engine_id", "=", params.engineId)
       .where("owner_plugin_id", params.ownerPluginId ? "=" : "is", params.ownerPluginId ?? null)
       .where("session_id", "=", params.sessionId)
-      // Blocked rows are terminal; their outcome was logged once when the turn was blocked.
       .where(outboxPayloadRequiresAdvancement())
-      .orderBy(outboxEnqueueSequence(), "asc"),
+      .orderBy("enqueue_sequence", "asc"),
   ).rows;
   let pending = false;
   for (const row of rows) {
+    if (row.payload_json === null) {
+      pending = true;
+      continue;
+    }
     // SAFETY: This module's typed writers own the persisted outbox payload union.
     const payload = JSON.parse(row.payload_json) as ContextEngineTurnOutboxPayload;
     if (payload.state === "ready") {
       pending = true;
       continue;
     }
-    if (payload.state === "blocked") {
-      continue;
-    }
     if (payload.state === "admitted") {
-      // Admission proves provider dispatch only. Without the host-owned accepted
-      // transition, later descendants may belong to a rejected fallback attempt.
       discardContextEngineTurnIntent({
         admission: payload.admission,
         database: params.database,
@@ -329,34 +318,6 @@ export function recoverContextEngineTurnOutbox(params: {
     pending ||= result === "ok" || isRetryableContextEngineTurnReadFailure(result);
   }
   return pending;
-}
-
-function listPendingContextEngineTurnSessions(
-  database: ContextEngineTurnOutboxConnection,
-  filter: ContextEngineTurnOutboxFilter & { sessionId?: string; limit: number },
-): string[] {
-  const query = pendingContextEngineTurns(database, filter, filter.sessionId || undefined)
-    .select("session_id")
-    // SQLite rowid preserves enqueue order among surviving pending rows.
-    // Use it instead of wall-clock timestamps, which can collide.
-    .select(oldestOutboxEnqueueSequence().as("oldest_enqueue_sequence"));
-  return executeSqliteQuerySync(
-    database.db,
-    query.groupBy("session_id").orderBy("oldest_enqueue_sequence", "asc").limit(filter.limit),
-  ).rows.map(({ session_id }) => session_id);
-}
-
-function readNextPendingContextEngineTurn(
-  database: ContextEngineTurnOutboxConnection,
-  filter: ContextEngineTurnOutboxFilter & { sessionId: string },
-): PendingContextEngineTurn | undefined {
-  return executeSqliteQueryTakeFirstSync(
-    database.db,
-    pendingContextEngineTurns(database, filter, filter.sessionId)
-      .select(["advancement_key", "payload_json", "session_id"])
-      .orderBy(outboxEnqueueSequence(), "asc")
-      .limit(1),
-  );
 }
 
 function completeContextEngineTurn(
@@ -413,11 +374,6 @@ function hasPendingContextEngineTurn(
   return executeSqliteQueryTakeFirstSync(database.db, query.limit(1)) !== undefined;
 }
 
-/**
- * Recovers a session's outbox before a run and, when nothing remains to
- * advance, records the known admission in the same transaction. The common
- * turn start therefore needs one database round trip.
- */
 function prepareContextEngineTurnRun(
   params: OutboxKernelParams<"prepareRun">,
 ): ContextEngineTurnOutboxWorkerOperations["prepareRun"]["output"] {
@@ -437,19 +393,40 @@ type OutboxCommand = SqliteWorkerCommand<ContextEngineTurnOutboxWorkerOperations
 type OutboxOutput =
   ContextEngineTurnOutboxWorkerOperations[keyof ContextEngineTurnOutboxWorkerOperations]["output"];
 
-/** Runs one outbox command's kernel on the borrowed connection. */
 export function executeContextEngineTurnOutboxCommand(
-  db: DatabaseSync,
+  db: EngineConnection,
   command: OutboxCommand,
 ): OutboxOutput {
   const database = { db };
   switch (command.type) {
     case "prepareRun":
       return prepareContextEngineTurnRun({ ...command.input, database });
-    case "listPendingSessions":
-      return listPendingContextEngineTurnSessions(database, command.input);
-    case "readNextPending":
-      return readNextPendingContextEngineTurn(database, command.input);
+    case "listPendingSessions": {
+      const filter = command.input;
+      const pending = pendingContextEngineTurns(database, filter, filter.sessionId || undefined);
+      const heads = pending
+        .select((eb) => eb.fn.min("enqueue_sequence").as("head"))
+        .groupBy("session_id");
+      return executeSqliteQuerySync(
+        database.db,
+        pending
+          .select("session_id")
+          .where("payload_state", "=", "ready")
+          .where("enqueue_sequence", "in", heads)
+          .orderBy("enqueue_sequence", "asc")
+          .limit(filter.limit),
+      ).rows.map(({ session_id }) => session_id);
+    }
+    case "readNextPending": {
+      const filter = command.input;
+      return executeSqliteQueryTakeFirstSync(
+        database.db,
+        pendingContextEngineTurns(database, filter, filter.sessionId)
+          .select(["advancement_key", "payload_json", "session_id"])
+          .orderBy("enqueue_sequence", "asc")
+          .limit(1),
+      );
+    }
     case "complete":
       completeContextEngineTurn(database, command.input.advancementKey);
       return undefined;

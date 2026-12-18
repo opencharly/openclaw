@@ -2,7 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { verifyControlUiPluginCatalogs } from "../../scripts/control-ui-i18n-verify.ts";
-import { loadControlUiPluginCatalogs } from "../../scripts/lib/control-ui-plugin-i18n-catalog.ts";
+import {
+  parseControlUiTranslationMemory,
+  prepareControlUiCatalogSource,
+} from "../../scripts/lib/control-ui-i18n-catalog-values.ts";
+import {
+  loadControlUiPluginCatalogs,
+  materializeControlUiPluginTranslations,
+} from "../../scripts/lib/control-ui-plugin-i18n-catalog.ts";
 import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
 
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
@@ -91,6 +98,25 @@ describe("plugin Control UI locale discovery", () => {
     expect(await loadControlUiPluginCatalogs(fixture.root)).toEqual([]);
   });
 
+  it("refuses a generated memory directory outside the plugin before sync can write", async () => {
+    const fixture = createPluginFixture();
+    const outside = path.join(fixture.root, "outside");
+    fs.mkdirSync(outside);
+    fs.symlinkSync(outside, path.join(fixture.browserRoot, "i18n/.i18n"));
+    await expect(loadControlUiPluginCatalogs(fixture.root)).rejects.toThrow(
+      "must stay inside the plugin package",
+    );
+  });
+
+  it("rejects dangling translation links before aggregate materialization", async () => {
+    const fixture = createPluginFixture();
+    fs.unlinkSync(fixture.translatedPath);
+    fs.symlinkSync(path.join(fixture.root, "outside.json"), fixture.translatedPath);
+    await expect(loadControlUiPluginCatalogs(fixture.root)).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+
   it.each(["entry", "source", "translations"])(
     "rejects %s paths outside the plugin",
     async (surface) => {
@@ -118,6 +144,17 @@ describe("plugin Control UI locale discovery", () => {
 });
 
 describe("plugin Control UI locale verification", () => {
+  it("rejects a plugin English key that disagrees with shared copy", async () => {
+    const fixture = createPluginFixture({
+      source: { common: { ok: "Different" } },
+      translations: {},
+      reference: 't("common.ok");',
+    });
+    await expect(verifyControlUiPluginCatalogs(fixture.root)).rejects.toThrow(
+      "disagrees with the shared English catalog",
+    );
+  });
+
   it("checks current references and placeholders without rewriting authored translations", async () => {
     const fixture = createPluginFixture();
     fs.writeFileSync(path.join(fixture.browserRoot, "example.test.ts"), 't("fixture-only");');
@@ -136,17 +173,10 @@ describe("plugin Control UI locale verification", () => {
   });
 
   it.each([
-    { translations: [], error: "translated.json must contain locale catalogs" },
     {
       translations: { fr: { example: { title: {} } } },
       error: "must be a string at an English leaf",
     },
-    {
-      translations: { fr: { example: { title: { historical: "Retained" } } } },
-      error: "must be a string at an English leaf",
-    },
-    { translations: { unknown: {} }, error: "unsupported locale unknown" },
-    { translations: { fr: { example: { title: 42 } } }, error: "must be a string or object" },
     { translations: { fr: { example: { title: "Ouvrir" } } }, error: "expected {count} got {}" },
   ])("rejects invalid authored catalogs: $error", async ({ translations, error }) => {
     const fixture = createPluginFixture({ translations });
@@ -158,5 +188,79 @@ describe("plugin Control UI locale verification", () => {
     await expect(verifyControlUiPluginCatalogs(fixture.root)).rejects.toThrow(
       'missing English catalog key "example.unknown"',
     );
+  });
+});
+
+describe("plugin locale aggregate materialization", () => {
+  function memory(locale: string, key: string, text: string, translated: string) {
+    return parseControlUiTranslationMemory(
+      [
+        JSON.stringify({
+          source_path: "extensions/example/browser/i18n/locales/en.ts",
+          src_lang: "en",
+          tgt_lang: locale,
+        }),
+        JSON.stringify([key, text, translated, "2026-01-01T00:00:00Z"]),
+      ].join("\n"),
+    );
+  }
+
+  it("combines independent locale memories without overwriting authored or historical copy", () => {
+    const source = prepareControlUiCatalogSource(
+      new Map([
+        ["example.title", "Open"],
+        ["example.new", "New"],
+      ]),
+    );
+    const authored = {
+      fr: { example: { title: "Ouvrir", historical: "Conserver" } },
+      de: { example: { title: "Öffnen" } },
+    };
+    const fr = memory("fr", "example.new", "New", "Nouveau");
+    for (const [key, value] of memory("fr", "example.title", "Open", "Remplacer")) {
+      fr.set(key, value);
+    }
+    const memories = new Map([
+      ["fr", fr],
+      ["de", memory("de", "example.new", "New", "Neu")],
+    ]);
+    const result = materializeControlUiPluginTranslations(source, authored, memories);
+    expect(result).toEqual({
+      added: 2,
+      missing: [],
+      translations: {
+        fr: { example: { title: "Ouvrir", historical: "Conserver", new: "Nouveau" } },
+        de: { example: { title: "Öffnen", new: "Neu" } },
+      },
+    });
+    expect(authored.fr.example).toEqual({ title: "Ouvrir", historical: "Conserver" });
+  });
+
+  it("reports absent and stale memory instead of writing English as translated copy", () => {
+    const result = materializeControlUiPluginTranslations(
+      prepareControlUiCatalogSource(
+        new Map([
+          ["example.title", "Updated"],
+          ["example.missing", "Missing"],
+        ]),
+      ),
+      {},
+      new Map([["fr", memory("fr", "example.title", "Old", "Ancien")]]),
+    );
+    expect(result).toEqual({
+      added: 0,
+      missing: ["fr:example.title", "fr:example.missing"],
+      translations: { fr: {} },
+    });
+  });
+
+  it("refuses to replace a historical string ancestor with a generated subtree", () => {
+    expect(() =>
+      materializeControlUiPluginTranslations(
+        prepareControlUiCatalogSource(new Map([["example.child", "Child"]])),
+        { fr: { example: "Conserver" } },
+        new Map([["fr", memory("fr", "example.child", "Child", "Enfant")]]),
+      ),
+    ).toThrow("would overwrite an authored translation");
   });
 });

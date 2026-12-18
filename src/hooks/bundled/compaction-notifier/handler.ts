@@ -16,6 +16,10 @@ const handler: HookHandler = async (event) => {
     }
 
     if (event.type === "session" && event.action === "compact:after") {
+      if (context.compactionOutcome === "skipped") {
+        event.messages.push("✅ Nothing to compact. Continuing from where I left off.");
+        return;
+      }
       const tokensBefore = asFiniteNumber(context.tokensBefore);
       const tokensAfter = asFiniteNumber(context.tokensAfter);
       const tokenDelta =

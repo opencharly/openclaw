@@ -15,12 +15,13 @@ import type {
 import { listAgentIds } from "./agent-scope-config.js";
 
 function captureCandidates(stores: readonly string[]) {
-  return [...new Set(stores.flatMap(listSqliteTargetCandidatePathsForSessionStorePath))]
+  return [
+    ...new Set(stores.flatMap((store) => listSqliteTargetCandidatePathsForSessionStorePath(store))),
+  ]
     .toSorted()
     .map((pathname) => ({ path: pathname, identity: readDatabasePathIdentitySync(pathname) }));
 }
 
-/** Retain lexical families, physical aliases, and absences before discovery yields. */
 export function prepareAgentSessionStoreDeletionSafety(
   cfg: OpenClawConfig,
   agentId: string,

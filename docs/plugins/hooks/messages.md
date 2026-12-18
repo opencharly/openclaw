@@ -29,6 +29,15 @@ helper forwards all three automatically. Share the recorder so the runtime and
 Gateway do not append the same user turn independently; mark runtime
 persistence only after a successful transcript write.
 
+The optional `ctx.turnAdoption` handle transfers custody of the input to a
+runtime takeover. Await `adopt()` immediately before backend submission; the host
+acknowledges adoption once and stops the ingress startup watchdog. Its
+`assertCurrent()` throws after dispatch cleanup or a failed adoption. Propagate
+adoption failures instead of returning a handled result so the input remains
+retryable. Forward the same handle through adapters, including when rebuilding
+the message context. The ACP helper does this automatically. Older callers may
+omit the handle; no SDK migration is required.
+
 The host-provided preparer records display ownership before the stored
 assistant append, using original runtime text captured before transcript-only
 hooks. It preserves raw content and IDs and grants no file access or write
@@ -62,6 +71,11 @@ whether a hook prevents durable chat admission. An ACP-only hook therefore
 does not block ordinary agent sessions. Omitted, empty, malformed, or partly
 unknown eligibility lists remain unrestricted. Missing or unknown dispatch
 context also keeps the hook eligible.
+
+For ACP dispatch, a thrown `reply_dispatch` error or timeout ends the turn as a
+task error. The host does not try another handler or the ordinary agent runtime:
+the invoked handler may already have started work. Missing handlers and explicit
+declines retain their fallback behavior.
 
 Use message hooks for channel-level routing and delivery policy:
 
@@ -100,8 +114,10 @@ metadata.
 
 Inbound claim and message-received events expose `media?:
 PluginHookMediaFact[]` as the standard attachment API. Each fact can carry
-`path`, `url`, `contentType`, `kind`, `transcribed`, `messageId`, and
-`workspaceDir`; array position is attachment identity. When a remote attachment
+`path`, `url`, `contentType`, `kind`, `transcribed`, `messageId`, `source`, and
+`workspaceDir`; array position is attachment identity. Attachments from a
+quoted or replied-to message carry `source: "quote"`; attachments sent with
+the current message omit `source`. When a remote attachment
 has not been staged locally yet, `media` is omitted,
 `mediaStagingPending: true`, and `originalMedia` contains the provider-side
 facts. Do not treat `originalMedia.path` as locally readable until a later
@@ -122,6 +138,13 @@ Decision rules:
   delivery, including replies routed back to the originating channel.
   Handlers run sequentially and each handler sees the latest payload produced
   by higher-priority handlers.
+- In native webchat, changing the text of the final failure reply changes the
+  notice in live chat, reloaded history, and the session list. The run still
+  fails immediately, and recovery actions such as **Try again** remain available
+  when eligible. An unchanged, canceled, or empty reply keeps the original
+  failure notice, as does a hook that fails or times out without a rewrite.
+  If the Gateway stops before the hook settles, the original notice is still
+  available after restart. Provider policy notices retain their required wording.
 - `reply_payload_sending` payloads do not expose runtime trust markers such as
   `trustedLocalMedia`; plugins can edit payload shape but cannot grant local
   media trust.

@@ -1,9 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
-import { resolveGlobalSingleton } from "../shared/global-singleton.js";
-import {
-  executeWithCachedStatement,
-  registerNodeSqliteDisposeCallback,
-} from "./kysely-sync-cache-state.js";
+import { postgresPhysicalFactsKey } from "./database-engine/physical-facts-contract.js";
+import { getPostgresPhysicalFacts } from "./database-engine/physical-facts.js";
+import { registerNodeSqliteDisposeCallback } from "./kysely-sync-cache-state.js";
+import type { EngineConnection, PostgresSqlConnection } from "./sql-connection.js";
+import { isPostgresSqlConnection } from "./sql-connection.js";
 import {
   beginSqliteDatabaseAdmissionOperation,
   beginSqliteDatabaseWrite,
@@ -17,6 +17,7 @@ import {
   publishSqliteDatabaseSchemaChange,
   readSqliteDatabaseWriteRevision,
   suspendSqliteDatabaseAdmission,
+  settleSqliteDatabaseAdmissionPublication,
 } from "./sqlite-database-admission.js";
 import {
   observeSqliteNativeClose,
@@ -24,6 +25,14 @@ import {
   type NativeSqlite,
 } from "./sqlite-native-observer.js";
 import { getSqlitePinnedReadSnapshot } from "./sqlite-pinned-read-snapshot.js";
+import { deferSqlitePostCommitPublication } from "./sqlite-post-commit.js";
+import {
+  forgetSqliteRowWatch,
+  noteSqliteRowWatchStatement,
+  hasPendingSqliteRowWatchSchema,
+  installSqliteRowWatch,
+  settleSqliteRowWatchControl,
+} from "./sqlite-row-watch.js";
 import {
   captureTrackedSqliteSchemaFacts as captureFacts,
   invalidateTrackedSqliteSchemaFacts as invalidate,
@@ -34,11 +43,14 @@ import { observeSchemaLifetime } from "./sqlite-schema-lifetime.js";
 import { canPreserveTransactionSnapshot } from "./sqlite-schema-mutation.js";
 import {
   finishSqliteReadScope,
+  postgresReadSnapshots,
   observeSqliteTransactionState as observeTransactionState,
+  sqliteSchemaOwners as owners,
   type SqliteSchemaOwner as SchemaOwner,
   type SchemaMutationListener,
   type SqliteReadOperationRevision,
   type SqliteReadScopeRevision,
+  type PostgresReadSnapshotRevision,
 } from "./sqlite-schema-scope.js";
 import {
   prepareSqliteTempTrackingSchema,
@@ -51,14 +63,67 @@ export type {
   SqliteReadScopeRevision,
 } from "./sqlite-schema-scope.js";
 
-const owners = resolveGlobalSingleton(
-  Symbol.for("openclaw.sqliteSchemaFacts"),
-  () => new WeakMap<DatabaseSync, SchemaOwner>(),
-);
+export function beginPostgresReadSnapshotScope(database: PostgresSqlConnection): () => void {
+  const schema = getPostgresPhysicalFacts(database);
+  const writeRevision = readSqliteDatabaseWriteRevision(database);
+  if (schema && writeRevision !== undefined) {
+    postgresReadSnapshots.set(database, {
+      schema,
+      writeRevision,
+      mutationRevision: database.mutationRevision,
+      snapshot: {},
+    });
+  }
+  return () => postgresReadSnapshots.delete(database);
+}
 
-/** Schema publications outside DDL (such as a deferred version marker) share this revision. */
+function isPostgresReadReceiptCurrent(
+  database: PostgresSqlConnection,
+  revision: PostgresReadSnapshotRevision,
+): boolean {
+  const schema = getSqliteDatabaseAdmission(database, postgresPhysicalFactsKey);
+  return (
+    database.isOpen &&
+    schema?.namespace === revision.schema.namespace &&
+    schema.storeId === revision.schema.storeId &&
+    schema.admissionId === revision.schema.admissionId &&
+    database.mutationRevision === revision.mutationRevision &&
+    readSqliteDatabaseWriteRevision(database) === revision.writeRevision
+  );
+}
+
+export function publishSqliteReadOperationFacts(
+  database: EngineConnection,
+  revision: SqliteReadOperationRevision,
+  publish: () => void,
+): void {
+  if (isPostgresSqlConnection(database) && revision.snapshot) {
+    deferSqlitePostCommitPublication(database, () => {
+      if (isPostgresReadReceiptCurrent(database, revision)) {
+        publish();
+      }
+    });
+    return;
+  }
+  publish();
+}
+
 export function invalidateSqliteSchemaFacts(database: DatabaseSync): void {
+  getSqliteDatabaseSchemaRevision(database);
   invalidateSchemaFacts(database, true);
+}
+
+export function refreshAdmittedSqliteSchemaFacts(
+  database: DatabaseSync,
+): SqliteSchemaFacts | undefined {
+  const owner = owners.get(database);
+  if (!owner?.admitted || owner.authorizerActive) {
+    return undefined;
+  }
+  publishSqliteDatabaseSchemaChange(database);
+  owner.transactionBaseFacts = undefined;
+  invalidate(owner);
+  return getAdmittedSqliteSchemaFacts(database);
 }
 
 function invalidateSchemaFacts(
@@ -95,7 +160,6 @@ function invalidateSchemaFacts(
   }
 }
 
-/** MAIN mutations and rollback revoke before execution; TEMP DDL only revokes local facts. */
 export function registerSqliteSchemaMutationListener(
   database: DatabaseSync,
   listener: SchemaMutationListener,
@@ -109,7 +173,6 @@ export function registerSqliteSchemaMutationListener(
   return () => listeners.delete(listener);
 }
 
-/** Fixed tracking shapes retain local facts; other TEMP DDL still expires its connection's facts. */
 export function installSqliteTempTrackingSchema(
   database: DatabaseSync,
   schema: SqliteTempTrackingSchema,
@@ -138,7 +201,6 @@ function trackSchemaChanges(
       owner.transactionalTempSchema = false;
       owner.transactionalFacts = false;
       if (snapshot && owner.admitted && !owner.authorizerActive) {
-        // A still-active native read cursor keeps its old catalog locally until the pin ends.
         owner.facts = facts
           ? { ...facts, revision: owner.revision }
           : captureFacts(database, owner);
@@ -153,11 +215,9 @@ function trackSchemaChanges(
       (owner.transactionalSchema || owner.transactionalTempSchema || owner.transactionalFacts)
     ) {
       if (owner.transactionalSchema) {
-        // A local first-use writer must publish to already-admitted sibling connections.
         publishSqliteDatabaseSchemaChange(database);
       }
       invalidate(owner);
-      // A batch may commit one transaction and leave another containing DDL open.
       owner.transactionalSchema &&= database.isTransaction;
       owner.transactionalTempSchema &&= database.isTransaction;
       owner.transactionalFacts = false;
@@ -168,7 +228,6 @@ function trackSchemaChanges(
       return { finish: () => {} };
     }
     const { control, dataChange } = mutation;
-    // The parser proves these batches contain only outer rollback plus ordinary reads.
     const schemaChange = control?.outerRollback === true ? false : mutation.schemaChange;
     const mainSchemaChange = mutation.mainSchemaChange && control?.outerRollback !== true;
     observeTransactionState(database, owner);
@@ -176,12 +235,16 @@ function trackSchemaChanges(
     const iterator = phase !== "bind" && !snapshot && !owner.capturing ? {} : undefined;
     const newSnapshot = snapshot && snapshot !== owner.snapshot && !owner.capturing;
     if (newSnapshot) {
-      if (!owner.transactionCatalogBound && database.isTransaction && owner.transactionRead) {
-        invalidate(owner);
+      if (
+        database.isTransaction &&
+        (owner.transactionRead || owner.transactionCatalogBound) &&
+        owner.processRevision !== getSqliteDatabaseSchemaRevision(database)
+      ) {
+        if (!owner.transactionCatalogBound) {
+          invalidate(owner);
+        }
         owner.transactionalFacts = true;
       } else {
-        // The pin marker precedes its first native step. Adopt committed facts now;
-        // only subsequent operations may preserve this pin's historical catalog.
         observeSchemaLifetime(database, owner, undefined);
         if (!owner.facts && !owner.transactionalSchema) {
           const retained = getSqliteDatabaseAdmission(database, schemaAdmission);
@@ -198,12 +261,12 @@ function trackSchemaChanges(
     }
     const wasTransaction = database.isTransaction;
     if (
-      writable &&
+      (writable || owner.processRevision === undefined) &&
       !wasTransaction &&
       (control?.kind === "BEGIN" || control?.kind === "SAVEPOINT")
     ) {
-      // Discover the physical admission before SQLite holds a transaction lock.
-      getSqliteDatabaseSchemaRevision(database);
+      const processRevision = getSqliteDatabaseSchemaRevision(database);
+      owner.processRevision ??= processRevision;
     }
     const openingMutationRevision =
       !wasTransaction && control?.kind === "BEGIN" && control.single
@@ -216,7 +279,6 @@ function trackSchemaChanges(
       Boolean(control) && !canPreserveTransactionSnapshot(control, wasTransaction);
     const rollback = control?.kind === "ROLLBACK";
     const rollsBackSchema = rollback && owner.transactionalSchema && !control.outerRollback;
-    // Row-only rollback expires reads without revoking schema-based authority.
     const notifySchema =
       (schemaChange && !mutation.temporaryTableSchemaChange) ||
       (rollback && owner.transactionalSchema);
@@ -239,18 +301,7 @@ function trackSchemaChanges(
     if (dataChange || mutation.temporaryTableSchemaChange || control?.kind === "ROLLBACK") {
       owner.mutationRevision += 1;
     }
-    if (control?.kind === "ROLLBACK") {
-      owner.rollbackRevision += 1;
-    }
-    if (
-      phase !== "bind" &&
-      wasTransaction &&
-      !control &&
-      owner.readDepth === 0 &&
-      !owner.transactionCatalogBound
-    ) {
-      // SQLite has no public txn_state API here. A raw read might have established a
-      // historical snapshot; only a local catalog capture can qualify it afterward.
+    if (phase !== "bind" && wasTransaction && !control && !owner.transactionCatalogBound) {
       owner.transactionRead = true;
     }
     const changesReadScope = schemaChange || dataChange || control !== undefined;
@@ -259,8 +310,8 @@ function trackSchemaChanges(
     );
     if ((dataChange && !temporaryWrite) || mainSchemaChange) {
       beginSqliteDatabaseWrite(database, mainSchemaChange || owner.nativeDepth > 0);
+      noteSqliteRowWatchStatement(database, mainSchemaChange, mutation.mayReplaceRows);
     }
-    // Writer admission can throw before a native operation owns the matching decrement.
     if (changesReadScope) {
       owner.mutationDepth += 1;
     }
@@ -276,18 +327,11 @@ function trackSchemaChanges(
     }
     return {
       stepped: () => {
-        if (
-          database.isTransaction &&
-          !control &&
-          !owner.transactionRead &&
-          !owner.transactionCatalogBound &&
-          owner.facts &&
-          owner.processRevision === getSqliteDatabaseSchemaRevision(database)
-        ) {
+        if (snapshot && owner.facts && database.isTransaction) {
           owner.transactionCatalogBound = true;
         }
       },
-      finish: (succeeded, abandoned) => {
+      finish: (succeeded, abandoned, noEffect) => {
         if (iterator && owner.unmanagedSnapshots.delete(iterator) && owner.iteratorFacts) {
           invalidate(owner);
           owner.iteratorFacts = false;
@@ -313,6 +357,9 @@ function trackSchemaChanges(
           !database.isTransaction &&
           !mainSchemaChange &&
           owner.schemaMutationRevision === pendingBefore;
+        if (control) {
+          settleSqliteRowWatchControl(database, control, owner.nativeDepth, rolledBack);
+        }
         if (rolledBack) {
           settle(false, true);
           owner.pendingSchema = false;
@@ -332,17 +379,22 @@ function trackSchemaChanges(
             if (!rolledBack) {
               settle(expiresRead);
             }
+            const readSchema =
+              owner.admitted && !owner.authorizerActive && !abandoned
+                ? getAdmittedSqliteSchemaFacts
+                : undefined;
             if (changedSchema && !database.isTransaction && !rolledBack) {
-              // Native errors may roll back callback DDL or follow committed batch DDL.
-              // Both require the actual settled catalog, never an intermediate capture.
               invalidate(owner);
               if (!succeeded) {
                 discardSqliteDatabaseTransactionAdmissions(database);
               }
-              if (owner.admitted && !owner.authorizerActive && !abandoned) {
-                getAdmittedSqliteSchemaFacts(database);
+              if (readSchema) {
+                readSchema(database);
                 owner.transactionBaseFacts = undefined;
               }
+            }
+            if (readSchema && !database.isTransaction && hasPendingSqliteRowWatchSchema(database)) {
+              installSqliteRowWatch(database, native, readSchema);
             }
             owner.pendingSchema = false;
           } finally {
@@ -357,17 +409,16 @@ function trackSchemaChanges(
           succeeded,
           openingMutationRevision,
         );
-        // A parked read cursor cannot retain custody of a settled sibling statement's write.
         if (owner.mutationDepth === 0 && !database.isTransaction) {
-          finishSqliteDatabaseWrite(database);
+          finishSqliteDatabaseWrite(database, noEffect);
         }
-        // A control batch may open a transaction and read before returning, even on error.
         owner.transactionRead ||= database.isTransaction && Boolean(control && !control.single);
       },
     };
   });
   observeSqliteNativeClose(database, () => {
     finishSqliteDatabaseWrite(database);
+    forgetSqliteRowWatch(database);
     releaseSqliteDatabaseAdmission(database);
   });
   owner.installTempTrackingSchema = (schema) => {
@@ -378,12 +429,12 @@ function trackSchemaChanges(
         schemaChange: unexpected,
         mainSchemaChange: unexpected,
         temporaryTableSchemaChange: false,
-        // Known generation triggers change no rows and must not revoke in-flight reads.
-        dataChange: unexpected || schema.kind !== "generation",
+        dataChange: true,
         temporaryWriteTables: [],
+        mayReplaceRows: false,
         control: undefined,
       });
-      if (!unexpected && schema.kind === "transcript-index") {
+      if (!unexpected) {
         for (const table of [schema.statusTable, schema.pendingTable]) {
           owner.isolatedTempTables.add(table.toLowerCase());
         }
@@ -405,27 +456,19 @@ function trackSchemaChanges(
     invalidate(owner);
     owner.readRevision = undefined;
     owner.transactionSnapshot = undefined;
-    // Native close can still fail; transaction settlement retains pending DDL publication.
   });
 }
 
-/** Local mutation witness; committed sibling writes use the physical admission revision. */
-export function readSqliteNativeMutationRevision(database: DatabaseSync): number | undefined {
-  return owners.get(database)?.mutationRevision;
+export function readSqliteNativeMutationRevision(database: EngineConnection): number | undefined {
+  return isPostgresSqlConnection(database)
+    ? database.mutationRevision
+    : owners.get(database)?.mutationRevision;
 }
 
-/** A callback inside native SQL cannot retain a token across that statement's rollback. */
-export function readSqliteRollbackRevision(database: DatabaseSync): number | undefined {
-  const owner = owners.get(database);
-  if (!owner) {
-    return undefined;
+export function hasUncommittedSqliteWrites(database: EngineConnection): boolean {
+  if (isPostgresSqlConnection(database)) {
+    return database.isTransaction && !postgresReadSnapshots.has(database);
   }
-  observeTransactionState(database, owner);
-  return owner.mutationDepth === 0 ? owner.rollbackRevision : undefined;
-}
-
-/** Derived caches may retain reads from a tracked transaction until its first mutation. */
-export function hasUncommittedSqliteWrites(database: DatabaseSync): boolean {
   const owner = owners.get(database);
   if (owner) {
     observeTransactionState(database, owner);
@@ -442,16 +485,23 @@ export function hasUncommittedSqliteWrites(database: DatabaseSync): boolean {
   );
 }
 
-/** Reuse schema only through unchanged synchronous transaction work, never as write authority. */
-export function canReuseSqliteSchemaInTransaction(database: DatabaseSync): boolean {
+export function canReuseSqliteSchemaInTransaction(database: EngineConnection): boolean {
+  if (isPostgresSqlConnection(database)) {
+    return false;
+  }
   const owner = owners.get(database);
   return owner !== undefined && !owner.authorizerActive && database.isTransaction;
 }
 
-/** Reuse row facts only inside admitted reads, never during a native write or snapshot. */
 export function getSqliteReadOperationRevision(
-  database: DatabaseSync,
+  database: EngineConnection,
 ): SqliteReadOperationRevision | undefined {
+  if (isPostgresSqlConnection(database)) {
+    const revision = postgresReadSnapshots.get(database);
+    return revision && database.isTransaction && isPostgresReadReceiptCurrent(database, revision)
+      ? revision
+      : undefined;
+  }
   if (database.isTransaction || getSqlitePinnedReadSnapshot(database)) {
     return undefined;
   }
@@ -459,10 +509,17 @@ export function getSqliteReadOperationRevision(
   return revision?.snapshot === undefined ? revision : undefined;
 }
 
-/** Stable identity for row facts in the admitted operation's current SQLite snapshot. */
 export function getSqliteReadScopeRevision(
-  database: DatabaseSync,
+  database: EngineConnection,
 ): SqliteReadScopeRevision | undefined {
+  if (isPostgresSqlConnection(database)) {
+    const revision = postgresReadSnapshots.get(database);
+    return database.isOpen &&
+      database.isTransaction &&
+      revision?.mutationRevision === database.mutationRevision
+      ? revision
+      : undefined;
+  }
   const owner = owners.get(database);
   if (owner) {
     observeTransactionState(database, owner);
@@ -516,8 +573,10 @@ export function getSqliteReadScopeRevision(
   });
 }
 
-/** Reuse row facts only inside an admitted synchronous operation. */
-export function runSqliteReadOperationSync<T>(database: DatabaseSync, operation: () => T): T {
+export function runSqliteReadOperationSync<T>(database: EngineConnection, operation: () => T): T {
+  if (isPostgresSqlConnection(database)) {
+    return operation();
+  }
   const owner = owners.get(database);
   if (!owner || owner.authorizerActive) {
     return operation();
@@ -533,18 +592,6 @@ export function runSqliteReadOperationSync<T>(database: DatabaseSync, operation:
   }
 }
 
-/** Explicit offline verification only; runtime caches use owning-writer receipts. */
-export function readSqliteDataVersion(database: DatabaseSync): number {
-  const row = executeWithCachedStatement(database, "PRAGMA data_version", [], (statement) =>
-    statement.get(),
-  );
-  if (typeof row?.data_version !== "number") {
-    throw new Error("SQLite did not return a numeric PRAGMA data_version");
-  }
-  return row.data_version;
-}
-
-/** Install at native open, before callers can retain statements or install an authorizer. */
 export function trackSqliteSchema(
   database: DatabaseSync,
   native: NativeSqlite,
@@ -553,10 +600,10 @@ export function trackSqliteSchema(
   if (!owners.has(database)) {
     const owner: SchemaOwner = {
       admitted: false,
+      publicationReady: false,
       revision: 0,
       readDepth: 0,
       mutationRevision: 0,
-      rollbackRevision: 0,
       mutationDepth: 0,
       transactionOpen: database.isOpen && database.isTransaction,
       transactionRead: false,
@@ -576,22 +623,21 @@ export function trackSqliteSchema(
     };
     owners.set(database, owner);
     trackSchemaChanges(database, owner, native, writable);
+    const processRevision = getSqliteDatabaseSchemaRevision(database, { existingOnly: true });
     const retained = getSqliteDatabaseAdmission(database, schemaAdmission, { existingOnly: true });
     if (retained) {
       owner.admitted = true;
       owner.facts = { ...retained, revision: owner.revision };
-      owner.processRevision = getSqliteDatabaseSchemaRevision(database);
+      owner.processRevision = processRevision;
     }
   }
 }
 
-/** Select first ordinary admission without querying or authorizing a connection. */
 export function isSqliteSchemaAdmissionCold(database: DatabaseSync): boolean {
   const owner = owners.get(database);
   return Boolean(owner && !owner.admitted && !owner.authorizerActive);
 }
 
-/** Admission retains schema facts; its header validator must stay synchronous and read-free. */
 export function admitSqliteSchema(
   database: DatabaseSync,
   validateUserVersion?: (userVersion: number) => void,
@@ -600,11 +646,25 @@ export function admitSqliteSchema(
   if (!owner) {
     throw new Error("SQLite schema admission requires a connection tracked from native open");
   }
+  const previouslyAdmitted = owner.admitted;
   owner.admitted = true;
-  getAdmittedSqliteSchemaFacts(database, validateUserVersion);
+  let facts: SqliteSchemaFacts | undefined;
+  try {
+    facts = getAdmittedSqliteSchemaFacts(database, validateUserVersion);
+  } catch (error) {
+    owner.admitted = previouslyAdmitted;
+    throw error;
+  }
+  if (
+    !owner.publicationReady &&
+    facts &&
+    owner.unmanagedSnapshots.size === 0 &&
+    !getSqlitePinnedReadSnapshot(database)
+  ) {
+    owner.publicationReady = settleSqliteDatabaseAdmissionPublication(database);
+  }
 }
 
-/** Match transferred proof against the schema owner's current admitted catalog. */
 export function adoptSqliteSchemaFacts(database: DatabaseSync, facts: SqliteSchemaFacts): boolean {
   const owner = owners.get(database);
   if (
@@ -624,25 +684,32 @@ export function adoptSqliteSchemaFacts(database: DatabaseSync, facts: SqliteSche
   );
 }
 
-/** Consume the physical database's admitted facts and owner-published schema changes. */
+export function getAdmittedSqlSchemaFacts(database: EngineConnection) {
+  return isPostgresSqlConnection(database)
+    ? getPostgresPhysicalFacts(database)
+    : getAdmittedSqliteSchemaFacts(database);
+}
+
 export function getAdmittedSqliteSchemaFacts(
-  database: DatabaseSync,
+  database: EngineConnection,
   validateUserVersion?: (userVersion: number) => void,
 ): SqliteSchemaFacts | undefined {
+  if (isPostgresSqlConnection(database)) {
+    return undefined;
+  }
   const owner = owners.get(database);
-  // Dynamic authorizer decisions cannot be represented by a cached schema result.
   if (!owner?.admitted || owner.authorizerActive) {
     return undefined;
   }
   const snapshot = getSqlitePinnedReadSnapshot(database);
   const unknownSnapshot =
-    (database.isTransaction && owner.transactionRead && !owner.transactionCatalogBound) ||
+    (database.isTransaction &&
+      (owner.transactionRead || owner.transactionCatalogBound) &&
+      owner.processRevision !== getSqliteDatabaseSchemaRevision(database)) ||
     owner.unmanagedSnapshots.size > 0;
   const scopeChanged = observeSchemaLifetime(database, owner, snapshot);
   if (!owner.facts) {
     owner.snapshot = snapshot;
-    // Managed operations refresh on their next admission. Unmanaged snapshots and
-    // sibling publications observed inside a transaction cannot outlive that snapshot.
     owner.transactionalFacts ||= database.isTransaction && (owner.readDepth === 0 || scopeChanged);
     const localSnapshot = unknownSnapshot || Boolean(snapshot) || owner.transactionalSchema;
     const retained =
@@ -660,7 +727,6 @@ export function getAdmittedSqliteSchemaFacts(
     owner.qualifiedSnapshot = snapshot;
     owner.transactionCatalogBound ||= database.isTransaction;
     if (!localSnapshot) {
-      // A sibling can publish DDL while this capture holds an older WAL snapshot.
       publishSqliteDatabaseAdmission(database, schemaAdmission, owner.facts, { schemaRevision });
     }
   } else {

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ErrorCodes } from "../../../packages/gateway-protocol/src/index.js";
 import { registerAgentHarness } from "../../agents/harness/registry.js";
 import type { AgentHarness } from "../../agents/harness/types.js";
@@ -11,7 +11,10 @@ import {
   setActivePluginRegistry,
 } from "../../plugins/runtime.js";
 import { sessionChanges } from "../../sessions/session-row-changes.js";
-import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
+import {
+  createOpenClawTestState,
+  withOpenClawTestState,
+} from "../../test-utils/openclaw-test-state.js";
 import { handleGatewayRequest } from "../server-methods.js";
 import { resolveGatewaySessionStoreTargetInWorker } from "../session-utils-store-worker.js";
 import { createWorkerPlacementMoveService } from "../worker-environments/placement-move-service.js";
@@ -31,11 +34,23 @@ import {
   makeFailedPlacement as failedPlacementRecord,
   makeReclaimedPlacement as reclaimedPlacementRecord,
   makeSessionTarget as targetWithEntry,
+  createCodexDeviceHarness,
 } from "./sessions-dispatch.test-support.js";
 import type { GatewayRequestContext, RespondFn } from "./types.js";
 
 const mocks = getDispatchTestMocks();
 const originalPluginRegistry = getActivePluginRegistry();
+const worktree = { id: "worktree-1", branch: "openclaw/cloud-test", repoRoot: "/repo" };
+const moveSource = { generation: 4, environmentId: "environment-previous", ownerEpoch: 1 };
+const projectProfiles = { "github.com/acme/app": "test" };
+
+beforeAll(async () => {
+  const state = await createOpenClawTestState({
+    layout: "state-only",
+    label: "sessions-dispatch",
+  });
+  return state.cleanup;
+});
 
 function useWorktreeSession(
   entry: Partial<NonNullable<Parameters<typeof targetWithEntry>[0]>> = {},
@@ -45,7 +60,7 @@ function useWorktreeSession(
     targetWithEntry({
       sessionId,
       ...entry,
-      worktree: { id: "worktree-1", branch: "openclaw/cloud-test", repoRoot: "/repo" },
+      worktree: { ...worktree },
     }),
   );
   mocks.findLiveByOwner.mockReturnValue({
@@ -68,11 +83,33 @@ function activePlacementRecord(): Extract<WorkerSessionPlacementRecord, { state:
 
 function dispatchContext(
   dispatch: NonNullable<GatewayRequestContext["workerPlacementDispatchService"]>["dispatch"],
+  overrides: Partial<GatewayRequestContext> = {},
 ): GatewayRequestContext {
   return makeContext({
     workerPlacementDispatchService: { dispatch },
     workerSessionPlacementService: { getMany: () => new Map() },
+    ...overrides,
   });
+}
+
+function capturePlacementChanges() {
+  const changes = vi.fn();
+  onTestFinished(
+    sessionChanges.subscribe((change) => {
+      if ("sessionKey" in change && change.agentId === undefined) {
+        changes(change);
+      }
+    }),
+  );
+  return changes;
+}
+
+function expectMoveResult(respond: RespondFn, state: string, generation: number) {
+  expect(respond).toHaveBeenCalledWith(
+    true,
+    { ok: true, key: sessionKey, sessionId, placement: { state, generation } },
+    undefined,
+  );
 }
 
 function expectDispatchError(
@@ -116,22 +153,7 @@ function expectReclaimed(respond: unknown, state = "reclaimed") {
 describe("sessions.dispatch", () => {
   beforeEach(() => {
     setActivePluginRegistry(createEmptyPluginRegistry(), "sessions-dispatch-test", "default");
-    const codexHarness: AgentHarness = {
-      id: "codex",
-      label: "Codex",
-      autoSelection: { providerIds: ["codex", "openai"] },
-      cloudPlacement: {
-        mode: "remote-exec",
-        devicePlacement: {
-          requiredNodeCommands: ["codex.exec-server.stdio.v1"],
-          consumesWorkerSlot: false,
-        },
-      },
-      supports: () => ({ supported: true, priority: 10 }),
-      async runAttempt() {
-        throw new Error("not used");
-      },
-    };
+    const codexHarness: AgentHarness = createCodexDeviceHarness();
     registerAgentHarness(codexHarness);
     vi.clearAllMocks();
     mocks.runCommandWithTimeout.mockResolvedValue({
@@ -167,7 +189,8 @@ describe("sessions.dispatch", () => {
     {
       name: "missing workspace",
       entry: { sessionId },
-      message: "sessions.dispatch requires a session-owned worktree or repository workspace",
+      message:
+        "sessions.dispatch requires a session-owned worktree, repository workspace, or device folder",
     },
     {
       name: "archived session",
@@ -202,15 +225,13 @@ describe("sessions.dispatch", () => {
     const dispatch = vi.fn();
 
     const respond = await invoke(
-      makeContext({
+      dispatchContext(dispatch, {
         getRuntimeConfig: () => ({
           cloudWorkers: {
             profiles: { test: { provider: "fake" } },
             projectProfiles: { "github.com/acme/app": "missing" },
           },
         }),
-        workerPlacementDispatchService: { dispatch },
-        workerSessionPlacementService: { getMany: () => new Map() },
       }),
       {},
     );
@@ -236,15 +257,13 @@ describe("sessions.dispatch", () => {
     const dispatch = vi.fn();
 
     const respond = await invoke(
-      makeContext({
+      dispatchContext(dispatch, {
         getRuntimeConfig: () => ({
           cloudWorkers: {
             profiles: { test: { provider: "fake" } },
-            projectProfiles: { "github.com/acme/app": "test" },
+            projectProfiles: { ...projectProfiles },
           },
         }),
-        workerPlacementDispatchService: { dispatch },
-        workerSessionPlacementService: { getMany: () => new Map() },
       }),
       {},
     );
@@ -262,18 +281,16 @@ describe("sessions.dispatch", () => {
           agentRuntimeOverride: runtime,
           providerOverride: provider,
           modelOverride: "model-test",
-          worktree: { id: "worktree-1", branch: "openclaw/cloud-test", repoRoot: "/repo" },
+          worktree: { ...worktree },
         }),
       );
       const dispatch = vi.fn();
       const respond = await invoke(
-        makeContext({
+        dispatchContext(dispatch, {
           workerEnvironmentService: {
             supportsExecutionMode: (_profileId: string, mode: "worker-turn" | "remote-exec") =>
               mode !== executionMode,
           } as never,
-          workerPlacementDispatchService: { dispatch },
-          workerSessionPlacementService: { getMany: () => new Map() },
         }),
       );
 
@@ -288,7 +305,7 @@ describe("sessions.dispatch", () => {
   it("moves an abandoned session back to the Gateway with exact-source CAS", async () => {
     useWorktreeSession();
     const move = vi.fn().mockResolvedValue({ state: "local", generation: 7 });
-    const source = { generation: 4, environmentId: "environment-previous", ownerEpoch: 1 };
+    const source = { ...moveSource };
     const placement = {
       ...failedPlacementRecord(),
       recoveryError: FORCED_WORKER_ABANDONMENT_ERROR,
@@ -320,16 +337,7 @@ describe("sessions.dispatch", () => {
       expect.any(Function),
       undefined,
     );
-    expect(respond).toHaveBeenCalledWith(
-      true,
-      {
-        ok: true,
-        key: sessionKey,
-        sessionId,
-        placement: { state: "local", generation: 7 },
-      },
-      undefined,
-    );
+    expectMoveResult(respond, "local", 7);
   });
 
   it("resolves a worker move through the canonical destination owner", async () => {
@@ -344,7 +352,7 @@ describe("sessions.dispatch", () => {
         },
       }),
       {
-        expected: { generation: 4, environmentId: "environment-previous", ownerEpoch: 1 },
+        expected: { ...moveSource },
         target: { kind: "profile", profileId: "test", machineClass: "beast", os: "os-b" },
       },
     );
@@ -377,7 +385,7 @@ describe("sessions.dispatch", () => {
           },
         }),
         {
-          expected: { generation: 4, environmentId: "environment-previous", ownerEpoch: 1 },
+          expected: { ...moveSource },
           target: { kind: "gateway" },
           ...(source.abandonSource ? { abandonSource: true } : {}),
         },
@@ -411,7 +419,7 @@ describe("sessions.dispatch", () => {
       const dispatch = vi.fn();
 
       const respond = await invoke(
-        makeContext({
+        dispatchContext(dispatch, {
           workerEnvironmentService: {
             readMachineShape: () => undefined,
             get: vi.fn(() => {
@@ -422,7 +430,6 @@ describe("sessions.dispatch", () => {
             }),
             supportsExecutionMode: () => true,
           } as never,
-          workerPlacementDispatchService: { dispatch },
           workerSessionPlacementService: {
             getMany: () => new Map([[sessionId, failedPlacementRecord()]]),
           },
@@ -430,14 +437,7 @@ describe("sessions.dispatch", () => {
       );
 
       expect(dispatch).not.toHaveBeenCalled();
-      expect(respond).toHaveBeenCalledWith(
-        false,
-        undefined,
-        expect.objectContaining({
-          code: ErrorCodes.INVALID_REQUEST,
-          message,
-        }),
-      );
+      expectDispatchError(respond, message);
     },
   );
 
@@ -449,12 +449,12 @@ describe("sessions.dispatch", () => {
         sessionId,
         providerOverride: "anthropic",
         modelOverride: "claude-test",
-        worktree: { id: "worktree-1", branch: "openclaw/cloud-test", repoRoot: "/repo" },
+        worktree: { ...worktree },
       }),
     );
     const dispatch = vi.fn();
     const respond = await invoke(
-      makeContext({
+      dispatchContext(dispatch, {
         getRuntimeConfig: () => ({
           cloudWorkers: {
             profiles: {
@@ -469,8 +469,6 @@ describe("sessions.dispatch", () => {
             },
           },
         }),
-        workerPlacementDispatchService: { dispatch },
-        workerSessionPlacementService: { getMany: () => new Map() },
       }),
     );
 
@@ -491,104 +489,114 @@ describe("sessions.dispatch", () => {
     expectDispatchError(respond, "Cloud workspace inventory exceeds its entry limit");
   });
 
-  it("delegates a provisioning managed-worktree session and projects placement", async () => {
-    useWorktreeSession(
-      {
-        agentRuntimeOverride: "openclaw",
-        permissionMode: "workspace",
-        sessionRoot: "/repo/worktree",
-      },
-      "/repo/worktree",
-    );
-    const dispatchedPlacement: WorkerSessionPlacementRecord = {
-      ...activePlacementRecord(),
-      environmentId: "environment-1",
-      generation: 5,
-      activeOwnerEpoch: 2,
-    };
-    const provisioning: WorkerSessionPlacementRecord = {
-      ...reclaimedPlacementRecord(),
-      state: "provisioning",
-      activeOwnerEpoch: null,
-      workspaceBaseManifestRef: null,
-      remoteWorkspaceDir: null,
-      workerBundleHash: null,
-      lastTranscriptAckCursor: null,
-      lastLiveEventAckCursor: null,
-      terminalReason: null,
-      terminalAtMs: null,
-    };
-    const dispatch = vi.fn(
-      async (
-        _request: WorkerPlacementDispatchRequest,
-        onTransition?: (placement: WorkerSessionPlacementRecord) => void,
-      ) => {
-        for (const state of [
-          "requested",
-          "provisioning",
-          "syncing",
-          "starting",
-          "active",
-        ] as const) {
-          onTransition?.({ ...dispatchedPlacement, state } as WorkerSessionPlacementRecord);
-        }
-        return dispatchedPlacement;
-      },
-    );
-    const context = makeContext({
-      getRuntimeConfig: () => ({
-        cloudWorkers: {
-          profiles: { test: { provider: "fake" }, mapped: { provider: "fake" } },
-          projectProfiles: { "github.com/acme/app": "mapped" },
+  it.each(["test", "cloud"])(
+    "dispatches a saved %s profile and projects placement",
+    async (profileId) => {
+      useWorktreeSession(
+        {
+          agentRuntimeOverride: "openclaw",
+          permissionMode: "workspace",
+          sessionRoot: "/repo/worktree",
         },
-      }),
-      getSessionEventSubscriberConnIds: () => new Set(),
-      workerPlacementDispatchService: { dispatch },
-      workerSessionPlacementService: { getMany: () => new Map([[sessionId, provisioning]]) },
-    });
-    const changes = vi.fn();
-    onTestFinished(
-      sessionChanges.subscribe((change) => {
-        // Capture placement broadcasts, excluding writes that prepare the fixture store.
-        if ("sessionKey" in change && change.agentId === undefined) {
-          changes(change);
-        }
-      }),
-    );
-    const respond = await invoke(context, { profileId: "test", machineClass: "large", os: "os-a" });
-    expect(mocks.runCommandWithTimeout).not.toHaveBeenCalled();
-
-    expect(dispatch).toHaveBeenCalledWith(
-      expect.objectContaining({
-        sessionId,
-        sessionKey,
-        agentId: "main",
-        executionMode: "worker-turn",
-        profileId: "test",
-        machineClass: "large",
-        os: "os-a",
-        devicePlacement: { requiredNodeCommands: [], consumesWorkerSlot: true },
-      }),
-      expect.any(Function),
-      undefined,
-      undefined,
-    );
-    expect(changes.mock.calls).toEqual(Array.from({ length: 5 }, () => [{ sessionKey }]));
-    expect(respond).toHaveBeenCalledWith(
-      true,
-      expect.objectContaining({
-        ok: true,
-        key: sessionKey,
-        sessionId,
-        placement: expect.objectContaining({
-          state: "active",
-          environmentId: "environment-1",
-          activeOwnerEpoch: 2,
+        "/repo/worktree",
+      );
+      const dispatchedPlacement: WorkerSessionPlacementRecord = {
+        ...activePlacementRecord(),
+        environmentId: "environment-1",
+        generation: 5,
+        activeOwnerEpoch: 2,
+      };
+      const provisioning: WorkerSessionPlacementRecord = {
+        ...reclaimedPlacementRecord(),
+        state: "provisioning",
+        activeOwnerEpoch: null,
+        workspaceBaseManifestRef: null,
+        remoteWorkspaceDir: null,
+        workerBundleHash: null,
+        lastTranscriptAckCursor: null,
+        lastLiveEventAckCursor: null,
+        terminalReason: null,
+        terminalAtMs: null,
+      };
+      const dispatch = vi.fn(
+        async (
+          _request: WorkerPlacementDispatchRequest,
+          onTransition?: (placement: WorkerSessionPlacementRecord) => void,
+        ) => {
+          for (const state of [
+            "requested",
+            "provisioning",
+            "syncing",
+            "starting",
+            "active",
+          ] as const) {
+            onTransition?.({ ...dispatchedPlacement, state } as WorkerSessionPlacementRecord);
+          }
+          return dispatchedPlacement;
+        },
+      );
+      const context = dispatchContext(dispatch, {
+        getRuntimeConfig: () => ({
+          cloudWorkers: {
+            profiles: {
+              test: { provider: "fake" },
+              mapped: { provider: "fake" },
+              cloud: {
+                provider: "crabbox",
+                install: "bundle",
+                suspendAfter: "45m",
+                settings: {
+                  provider: "aws",
+                  target: "linux",
+                  class: "standard",
+                  ttl: "8h",
+                  idleTimeout: "45m",
+                  warmImage: true,
+                },
+              },
+            },
+            projectProfiles: { "github.com/acme/app": "mapped" },
+          },
         }),
-      }),
-      undefined,
-    );
-  });
+        getSessionEventSubscriberConnIds: () => new Set(),
+        workerSessionPlacementService: { getMany: () => new Map([[sessionId, provisioning]]) },
+      });
+      const changes = capturePlacementChanges();
+      const respond = await invoke(context, { profileId, machineClass: "large", os: "os-a" });
+      expect(mocks.runCommandWithTimeout).not.toHaveBeenCalled();
+
+      expect(dispatch).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionId,
+          sessionKey,
+          agentId: "main",
+          executionMode: "worker-turn",
+          profileId,
+          machineClass: "large",
+          os: "os-a",
+          devicePlacement: { requiredNodeCommands: [], consumesWorkerSlot: true },
+        }),
+        expect.any(Function),
+        expect.any(Function),
+        undefined,
+      );
+      expect(changes.mock.calls).toEqual(Array.from({ length: 5 }, () => [{ sessionKey }]));
+      expect(respond).toHaveBeenCalledWith(
+        true,
+        expect.objectContaining({
+          ok: true,
+          key: sessionKey,
+          sessionId,
+          placement: expect.objectContaining({
+            state: "active",
+            environmentId: "environment-1",
+            activeOwnerEpoch: 2,
+          }),
+        }),
+        undefined,
+      );
+    },
+  );
   it("requires admin before resolving a configured project profile", async () => {
     await withOpenClawTestState({ scenario: "minimal" }, async (state) => {
       const cfg = {
@@ -606,7 +614,7 @@ describe("sessions.dispatch", () => {
           updatedAt: 1,
           providerOverride: "anthropic",
           modelOverride: "claude-test",
-          worktree: { id: "worktree-1", branch: "openclaw/cloud-test", repoRoot: "/repo" },
+          worktree: { ...worktree },
         },
       );
       mocks.resolveTarget.mockImplementation(resolveGatewaySessionStoreTargetInWorker);
@@ -622,11 +630,9 @@ describe("sessions.dispatch", () => {
         stderr: "",
       });
       const dispatch = vi.fn().mockResolvedValue(activePlacementRecord());
-      const context = makeContext({
+      const context = dispatchContext(dispatch, {
         getRuntimeConfig: () => cfg,
         logGateway: { warn: vi.fn() } as never,
-        workerPlacementDispatchService: { dispatch },
-        workerSessionPlacementService: { getMany: () => new Map() },
       });
       const controller = new AbortController();
       const request = async (scope: "operator.write" | "operator.admin") => {
@@ -679,7 +685,7 @@ describe("sessions.dispatch", () => {
 
       expect(mocks.runCommandWithTimeout).toHaveBeenCalledWith(
         ["git", "-C", "/repo/worktree", "config", "--get", "remote.origin.url"],
-        { timeoutMs: 4_000 },
+        { timeoutMs: 4_000, env: { GIT_NO_LAZY_FETCH: "1" } },
       );
       expect(dispatch).toHaveBeenCalledWith(
         expect.objectContaining({ profileId: "mapped" }),
@@ -704,7 +710,7 @@ describe("sessions.dispatch", () => {
     { name: "joins an exact draining abandonment retry", joined: true },
   ])("$name and returns the committed local placement", async ({ joined }) => {
     useWorktreeSession({ agentRuntimeOverride: "openclaw" });
-    const source = { generation: 4, environmentId: "environment-previous", ownerEpoch: 1 };
+    const source = { ...moveSource };
     const active = activePlacementRecord();
     const draining = { ...active, state: "draining" as const, generation: 5 };
     const existing = joined ? draining : active;
@@ -759,31 +765,14 @@ describe("sessions.dispatch", () => {
         getMany: () => new Map([[sessionId, existing]]),
       },
     });
-    const changes = vi.fn();
-    onTestFinished(
-      sessionChanges.subscribe((change) => {
-        // Placement ownership also publishes qualified changes; these are the broadcaster receipts.
-        if ("sessionKey" in change && change.agentId === undefined) {
-          changes(change);
-        }
-      }),
-    );
+    const changes = capturePlacementChanges();
     const respond = await invokeSessionMove(context, {
       expected: source,
       target: { kind: "gateway" },
       abandonSource: true,
     });
 
-    expect(respond).toHaveBeenCalledWith(
-      true,
-      {
-        ok: true,
-        key: sessionKey,
-        sessionId,
-        placement: { state: "local", generation: 9 },
-      },
-      undefined,
-    );
+    expectMoveResult(respond, "local", 9);
     expect(validateAbandonSource).toHaveBeenCalledTimes(joined ? 0 : 1);
     expect(changes.mock.calls).toEqual([[{ sessionKey }], [{ sessionKey }]]);
     expect(recordPlacementMoveError).not.toHaveBeenCalled();
@@ -794,15 +783,7 @@ describe("sessions.dispatch", () => {
       const reclaimed = reclaimedPlacementRecord();
       const reclaim = vi.fn().mockResolvedValue(reclaimed);
       const context = reclaimContext(() => reclaimed, reclaim);
-      const changes = vi.fn();
-      onTestFinished(
-        sessionChanges.subscribe((change) => {
-          // Capture placement broadcasts, excluding writes that prepare the fixture store.
-          if ("sessionKey" in change && change.agentId === undefined) {
-            changes(change);
-          }
-        }),
-      );
+      const changes = capturePlacementChanges();
       const respond = await invokeSessionReclaim(context);
 
       expect(reclaim).toHaveBeenCalledWith(
@@ -868,15 +849,7 @@ describe("sessions.dispatch", () => {
         },
       );
 
-      const changes = vi.fn();
-      onTestFinished(
-        sessionChanges.subscribe((change) => {
-          // Capture placement broadcasts, excluding writes that prepare the fixture store.
-          if ("sessionKey" in change && change.agentId === undefined) {
-            changes(change);
-          }
-        }),
-      );
+      const changes = capturePlacementChanges();
       const respond = await invokeSessionReclaim(context);
 
       expectReclaimed(respond);
@@ -905,20 +878,13 @@ describe("sessions.dispatch", () => {
           });
           const context = reclaimContext(() => placement, reclaim, {
             broadcastToConnIds: vi.fn(),
-            chatAbortControllers: new Map(),
             getSessionEventSubscriberConnIds: () => new Set(["another-client"]),
           });
+          const cfg = context.getRuntimeConfig();
+          setRuntimeConfigSnapshot(cfg, cfg);
 
           try {
-            const changes = vi.fn();
-            onTestFinished(
-              sessionChanges.subscribe((change) => {
-                // Capture placement broadcasts, excluding writes that prepare the fixture store.
-                if ("sessionKey" in change && change.agentId === undefined) {
-                  changes(change);
-                }
-              }),
-            );
+            const changes = capturePlacementChanges();
             const respond = await invokeSessionReclaim(context);
 
             expect(respond).toHaveBeenCalledWith(
@@ -942,5 +908,115 @@ describe("sessions.dispatch", () => {
         });
       },
     );
+  });
+});
+
+describe("device-folder placement constraints", () => {
+  beforeEach(() => {
+    mocks.resolveTarget.mockReturnValue(
+      targetWithEntry({
+        sessionId,
+        deviceFolder: { deviceId: "folder-node", path: "/existing/non-git" },
+      }),
+    );
+  });
+  it.each([{ autoDevice: true as const }, { deviceId: "other-node" }, { profileId: "test" }, {}])(
+    "rejects a non-pinned dispatch %j before provisioning",
+    async (target) => {
+      const dispatch = vi.fn();
+      const respond = await invoke(dispatchContext(dispatch), target);
+      expectDispatchError(respond, expect.stringContaining("dispatch explicitly to that device"));
+      expect(dispatch).not.toHaveBeenCalled();
+    },
+  );
+  it.each([false, true])("refuses Move/Continue on Gateway (abandon=%s)", async (abandon) => {
+    const move = vi.fn();
+    const respond = await invokeSessionMove(
+      makeContext({
+        workerPlacementDispatchService: { dispatch: vi.fn(), move },
+        workerSessionPlacementService: { getMany: () => new Map() },
+      }),
+      {
+        expected: { generation: 1, environmentId: "node-environment", ownerEpoch: 1 },
+        target: { kind: "gateway" },
+        ...(abandon ? { abandonSource: true as const } : {}),
+      },
+    );
+    expectDispatchError(respond, expect.stringContaining("cannot move or Continue on Gateway"));
+    expect(move).not.toHaveBeenCalled();
+  });
+  it("refuses recovery onto the Gateway before reclaim", async () => {
+    const reclaim = vi.fn();
+    const respond = await invokeSessionReclaim(
+      reclaimContext(reclaimActivePlacement, reclaim),
+      undefined,
+      { recoverToGateway: { expectedGeneration: 3 } },
+    );
+    expectDispatchError(respond, expect.stringContaining("recovery to Gateway is unavailable"));
+    expect(reclaim).not.toHaveBeenCalled();
+  });
+});
+
+describe("required-sandbox placement", () => {
+  beforeEach(() => {
+    mocks.resolveTarget.mockReturnValue(targetWithEntry({ sessionId, sandbox: "required" }));
+  });
+  const getRuntimeConfig = () => ({
+    cloudWorkers: {
+      profiles: { paired: { provider: "device", settings: { device: "device-1" } } },
+    },
+  });
+  it.each([{ autoDevice: true as const }, { deviceId: "device-1" }, { profileId: "paired" }])(
+    "refuses a paired-device dispatch %j before provisioning",
+    async (target) => {
+      const dispatch = vi.fn();
+      const respond = await invoke(
+        dispatchContext(dispatch, { getRuntimeConfig } as never),
+        target,
+      );
+      expectDispatchError(respond, expect.stringContaining("requires a sandbox"));
+      expect(dispatch).not.toHaveBeenCalled();
+    },
+  );
+  it("refuses a repository default profile on a paired device", async () => {
+    useWorktreeSession({ sandbox: "required" }, "/repo/worktree");
+    mocks.runCommandWithTimeout.mockResolvedValue({
+      code: 0,
+      stdout: "https://github.com/acme/app.git\n",
+      stderr: "",
+    });
+    const dispatch = vi.fn();
+    const respond = await invoke(
+      dispatchContext(dispatch, {
+        getRuntimeConfig: () => ({
+          cloudWorkers: {
+            ...getRuntimeConfig().cloudWorkers,
+            projectProfiles: { "github.com/acme/app": "paired" },
+          },
+        }),
+      } as never),
+      {},
+    );
+    expectDispatchError(respond, expect.stringContaining("requires a sandbox"));
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+  it.each([
+    { kind: "device" as const, deviceId: "device-1" },
+    { kind: "profile" as const, profileId: "paired" },
+  ])("refuses a move onto a paired device: %j", async (target) => {
+    const move = vi.fn();
+    const respond = await invokeSessionMove(
+      makeContext({
+        getRuntimeConfig,
+        workerPlacementDispatchService: { dispatch: vi.fn(), move },
+        workerSessionPlacementService: { getMany: () => new Map() },
+      } as never),
+      {
+        expected: { generation: 1, environmentId: "cloud-environment", ownerEpoch: 1 },
+        target,
+      },
+    );
+    expectDispatchError(respond, expect.stringContaining("requires a sandbox"));
+    expect(move).not.toHaveBeenCalled();
   });
 });

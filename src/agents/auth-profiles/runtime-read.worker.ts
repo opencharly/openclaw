@@ -25,7 +25,6 @@ type NativeReadHost = {
   loadRuntimeAuthProfileStore: NativeReadHost["loadAuthProfileStoreForAgent"];
 };
 
-/** Catalog requests already own native reads and writes; only the host opens broker actors. */
 export function readAuthProfileStoreInWorker<T>(
   host: NativeReadHost,
   consume?: (reads: PreparedAuthProfileStoreReads) => Promise<T>,
@@ -50,6 +49,8 @@ export function readAuthProfileStoreInWorker<T>(
       readStore: async (agentDir, readOptions) =>
         runInCapturedScope(() => host.loadAuthProfileStoreForAgent(agentDir, readOptions, env)),
       assertCurrent: () => worker.assertOwner(env),
+      readFreshStore: async () =>
+        runInCapturedScope(() => host.loadRuntimeAuthProfileStore(effectiveAgentDir, options, env)),
       materializePersonalProfile: async (store) =>
         !scope.isolated && profileId && isUserModelAuthProfileId(profileId)
           ? runInCapturedScope(() => materializePersonalAuthProfile(store, profileId))

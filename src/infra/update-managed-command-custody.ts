@@ -6,7 +6,11 @@ import type {
   CommandProcessCustody,
   CommandProcessIdentity,
 } from "../process/command-process-custody.types.js";
-import { managedCommandCustody } from "./update-managed-service-handoff-children.js";
+import { isPidDefinitelyDead } from "../shared/pid-alive.js";
+import {
+  managedCommandCustody,
+  managedCommandUnsettled,
+} from "./update-managed-service-handoff-children.js";
 import {
   prepareManagedHandoffLeaseDatabaseIdentity,
   type ManagedUpdateLeaseDatabaseIdentity,
@@ -26,7 +30,23 @@ export type ManagedCommandProcessAuthority = {
   databaseIdentity: ManagedUpdateLeaseDatabaseIdentity;
 };
 
-/** Adapt command-process settlement to the existing durable update lease owner. */
+export class CommandReservationCandidatesError extends Error {
+  constructor(key: string) {
+    super(`A process started with native command reservation ${key} is still running`);
+    this.name = "CommandReservationCandidatesError";
+  }
+}
+
+function commandBirthIdentity(identity: CommandProcessIdentity): string | undefined {
+  return identity.startedAt === null
+    ? undefined
+    : String(
+        process.platform === "darwin"
+          ? Math.floor(identity.startedAt / 1_000_000)
+          : identity.startedAt,
+      );
+}
+
 export async function createManagedCommandProcessCustody(options: {
   roots: readonly string[];
   runId: string;
@@ -68,7 +88,6 @@ export async function createManagedCommandProcessCustody(options: {
   });
   options.assertCurrent?.();
   const anchorOwner = options.anchorOwner ?? `doctor:${randomUUID()}`;
-  // Legacy updaters supply Doctor custody without a run ID; retain its invocation identity.
   const commandOwner = options.runId === "" ? anchorOwner : options.runId;
   const parents = new Map(options.parents?.map((parent) => [parent.key, parent]));
   const anchors = new Map<string, ManagedHandoffLease>();
@@ -92,7 +111,6 @@ export async function createManagedCommandProcessCustody(options: {
             if (root.includes("/.openclaw-update-child-")) {
               throw new Error("Doctor command custody requires its delegated parent authority");
             }
-            // Shipped updaters inspect descendants only after finding a canonical root.
             const anchor = store.acquire(root, anchorOwner, { kind: "update" });
             if (anchor.kind !== "acquired") {
               throw new Error("Doctor root custody is busy");
@@ -114,7 +132,6 @@ export async function createManagedCommandProcessCustody(options: {
           leases.push(acquired.lease);
         }
       } catch (error) {
-        // No spawn has been requested while constructing the reservation.
         for (const lease of leases) {
           store.releaseCommandReservation(lease);
         }
@@ -122,9 +139,21 @@ export async function createManagedCommandProcessCustody(options: {
       }
       let bound = false;
       return {
-        spawned({ pid }) {
+        spawned(identity) {
           options.assertCurrent?.();
-          const next = store.bindUpdateChildren(leases, pid, argv);
+          if (
+            process.platform !== "win32" &&
+            identity.startedAt === null &&
+            isPidDefinitelyDead(identity.pid)
+          ) {
+            return;
+          }
+          const startIdentity = commandBirthIdentity(identity);
+          const executor =
+            startIdentity === undefined
+              ? store.processIdentity(identity.pid, argv)
+              : { pid: identity.pid, startIdentity };
+          const next = store.bindUpdateChildren(leases, executor);
           if (!next) {
             throw new Error("Managed command custody binding was not retained");
           }
@@ -182,7 +211,6 @@ export async function createManagedCommandProcessCustody(options: {
       >();
       for (const lease of observed) {
         const identity = expected.get(lease.executor.pid);
-        // Installation roots are shared; another helper cannot settle this Doctor's receipt.
         if (lease.helper.pid !== helperPid && !identity) {
           foreignCustody.add(
             `Native command PID ${lease.executor.pid}: foreign custody, owned by Doctor ${lease.helper.pid}. Installation replacement remains blocked while that custody is live.`,
@@ -194,6 +222,16 @@ export async function createManagedCommandProcessCustody(options: {
             `Native command custody for PID ${lease.executor.pid} belongs to another Doctor`,
           );
         }
+        if (
+          managedCommandCustody(lease) === "reserved" &&
+          store.processState(lease.helper) === "dead"
+        ) {
+          if (managedCommandUnsettled(lease, store.processState)) {
+            throw new CommandReservationCandidatesError(lease.key);
+          }
+          leases.push(lease);
+          continue;
+        }
         const namespace = roots.find((root) => {
           const prefix = `${root}/`;
           return (
@@ -204,15 +242,7 @@ export async function createManagedCommandProcessCustody(options: {
         if (managedCommandCustody(lease) !== "bound" || !identity || !namespace) {
           throw new Error(`Unmatched native command reservation for PID ${lease.executor.pid}`);
         }
-        // Published Darwin lease identities retain epoch seconds; physical custody uses microseconds.
-        const birth =
-          identity.startedAt === null
-            ? undefined
-            : String(
-                process.platform === "darwin"
-                  ? Math.floor(identity.startedAt / 1_000_000)
-                  : identity.startedAt,
-              );
+        const birth = commandBirthIdentity(identity);
         if (birth !== undefined && lease.executor.startIdentity !== birth) {
           throw new Error(`Native command birth identity changed for PID ${identity.pid}`);
         }

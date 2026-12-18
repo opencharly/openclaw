@@ -5,9 +5,11 @@ import type {
   SessionGitHubPublishParams,
   SessionGitHubStatusResult,
 } from "../../packages/gateway-protocol/src/schema/session-github-publication.js";
+import { resolveGitHubHost } from "../agents/github-host-runtime.js";
 import { preparePersonalGitHubPublicationIdentity } from "../agents/github-tool-identity.js";
 import { acquireWorktreeRunLease } from "../agents/worktrees/run-lease.js";
 import { resolveSessionWorkStartError } from "../config/sessions/lifecycle.js";
+import { isAbortError } from "../infra/abort-signal.js";
 import { warnPluginSdkDeprecation } from "../plugins/sdk-deprecation.js";
 import { readGitHubPublicationSessionLifecycleInWorker } from "../state/github-publication-session-lifecycles.js";
 import { captureOpenClawStateWorkerContext } from "../state/openclaw-state-worker-context.js";
@@ -20,20 +22,20 @@ import type { PersonalGitHubAction } from "./github-personal-oauth.js";
 import { presentPersonalGitHubPublicationStatusAsync } from "./github-personal-publication-status.js";
 import { personalGitHubRequestDigest } from "./github-personal-publication-store.js";
 import type { PersonalGitHubPublicationRow } from "./github-personal-publication-store.worker.js";
+import { readGitHubPublicationWorktreeOwner } from "./github-publication-availability.js";
 import {
-  readGitHubPublicationWorktreeOwner,
-  type PublicationSessionIdentity as SessionIdentity,
-} from "./github-publication-availability.js";
-import { executeGitHubPublication } from "./github-publication-executor.js";
-import {
+  GitHubPublicationRecoveryPendingError,
   GitHubPublicationRequesterUnavailableError,
   rejectGitHubPublicationSelection,
+  resolveGitHubPublicationFailure,
   type GitHubPublicationPreparation,
 } from "./github-publication-failure.js";
 import { captureGitHubPublicationWorkspaceSnapshot } from "./github-publication-git-transport.js";
+import { publishGitHubWorktree } from "./github-publication-publish.js";
 import { projectGitHubPublicationResult } from "./github-publication-receipt.js";
 import { insertPersonalGitHubPublicationAsync } from "./github-publication-request-async.js";
 import type { GitHubPublicationRequesterV2 } from "./github-publication-requester.js";
+import type { PublicationSessionIdentity as SessionIdentity } from "./github-publication-session.types.js";
 import { bindGitHubPublicationSourceLifetime } from "./github-publication-source.js";
 import {
   claimPersonalGitHubPublicationAsync,
@@ -43,7 +45,7 @@ import {
 import { prepareGitHubPublicationTarget } from "./github-publication-target.js";
 import type { WorkerSessionPlacementStore } from "./worker-environments/placement-store.js";
 
-/** @deprecated Use PersonalGitHubSessionActionV2; removed in the next Plugin SDK major. */
+/** @deprecated Use PersonalGitHubSessionActionV2; final compatibility day: 2026-12-31; removal in the first January 2027 stable release. */
 export type PersonalGitHubSessionAction = PersonalGitHubAction & {
   sessionId: string;
   sessionKey: string;
@@ -51,12 +53,16 @@ export type PersonalGitHubSessionAction = PersonalGitHubAction & {
   lifecycleRevision: string | null;
 };
 export type PersonalGitHubSessionActionV2 = PersonalGitHubSessionAction &
-  Pick<GitHubPublicationRequesterV2, "version" | "signal" | "prepareSource">;
+  Pick<
+    GitHubPublicationRequesterV2,
+    "version" | "signal" | "prepareSource" | "prepareDispatchCredential"
+  >;
 type Selection = { generation: string; account: { accountId: number; login: string } };
 type PersonalPublicationWorkspace = {
   assertCurrent: () => void;
   assertCustody: () => void;
   worktree: Awaited<ReturnType<typeof readGitHubPublicationWorktreeOwner>>["worktree"];
+  loaded: Awaited<ReturnType<typeof readGitHubPublicationWorktreeOwner>>["loaded"];
 };
 
 export {
@@ -71,8 +77,9 @@ export function assertPersonalGitHubPublicationReplay(
     identity_login: string;
     title: string | null;
     body: string | null;
+    draft: number | null;
   },
-  input: Pick<SessionGitHubPublishParams, "title" | "body">,
+  input: Pick<SessionGitHubPublishParams, "title" | "body" | "draft">,
   selected: Selection,
 ): void {
   if (
@@ -80,7 +87,10 @@ export function assertPersonalGitHubPublicationReplay(
     existing.identity_account_id !== selected.account.accountId ||
     existing.identity_login.toLowerCase() !== selected.account.login.toLowerCase() ||
     existing.title !== (input.title ?? null) ||
-    existing.body !== (input.body ?? null)
+    existing.body !== (input.body ?? null) ||
+    (existing.draft == null
+      ? input.draft === false
+      : existing.draft !== Number(input.draft ?? false))
   ) {
     throw new Error("My GitHub publication idempotency key was reused with a different selection.");
   }
@@ -103,12 +113,12 @@ export async function bindPersonalGitHubPublicationSelection(
   let prepared = await prepareUserGitHubConnection(action.owner).catch(rejectRevokedConnection);
   const assertCurrent = () => {
     action.assertCurrent();
+    let record: ReturnType<typeof prepared.read>;
     try {
-      prepared.assertCurrent();
+      record = prepared.read();
     } catch (error) {
       rejectRevokedConnection(error);
     }
-    const record = prepared.connection;
     if (
       record?.generation !== selected.generation ||
       record.selection.kind !== "connected" ||
@@ -146,7 +156,9 @@ export async function preparePersonalGitHubPublicationSelection(
   assertCurrent();
   try {
     await requestCurrentPersonalGitHubRefresh(bound.owner);
+    await bound.refresh();
   } catch {
+    await bound.refresh();
     assertCurrent();
     throw new Error(
       "My GitHub credentials are unavailable; reconnect My GitHub before publishing.",
@@ -224,7 +236,7 @@ export function createPersonalGitHubPublicationCoordinator(
       };
       try {
         assertCurrent();
-        return await run({ assertCurrent, assertCustody, worktree });
+        return await run({ assertCurrent, assertCustody, worktree, loaded: worktreeOwner.loaded });
       } finally {
         await lease.release();
       }
@@ -268,61 +280,61 @@ export function createPersonalGitHubPublicationCoordinator(
     const execution = await claimPersonalGitHubPublicationAsync(row, instanceId, authority);
     active.set(row.request_id, execution.row.execution_id);
     try {
-      return await executeGitHubPublication<PersonalGitHubPublicationRow>({
-        initial: execution.row,
-        validateAuthority: () => {
-          assertCurrent();
-          return execution.ownsExecution();
-        },
-        validateCustody: () => {
-          workspace.assertCustody();
-          return execution.ownsExecution();
-        },
-        assertWorkflowChangesAllowed: assertCurrent,
-        identity: {
-          prepare: async () =>
-            await preparePersonalGitHubPublicationSelection(bound, workspace.assertCurrent),
-          isCurrent: (identity) => {
-            assertCurrent();
-            return (
-              identity.source === "personal" &&
-              identity.profileId === bound.profileId &&
-              identity.account.accountId === selected.account.accountId
-            );
-          },
-        },
+      const identity = await preparePersonalGitHubPublicationSelection(
+        bound,
+        workspace.assertCurrent,
+      );
+      assertCurrent();
+      const published = await publishGitHubWorktree({
+        row: execution.row,
+        cwd: workspace.worktree.path,
+        storePath: workspace.loaded.storePath,
+        readCurrentEntry: () => workspace.loaded.entry,
+        identity,
         target: {
           pushRepository: row.push_repository,
           repository: row.repository,
+          branch: row.branch,
           baseBranch: row.base_branch,
+          pushOwner: row.push_repository.split("/")[0]!,
+          githubHost: identity.host ?? resolveGitHubHost(),
         },
-        bindWorkspaceSnapshot: () => {
-          throw new Error("My GitHub publication is missing its accepted snapshot.");
-        },
-        updatePublishingFacts: (facts) => {
-          assertCurrent();
-          if (
-            facts.repository !== row.repository ||
-            facts.branch !== row.branch ||
-            facts.baseBranch !== row.base_branch ||
-            facts.sourceHeadCommit !== row.source_head_commit ||
-            facts.workspaceTree !== row.workspace_tree
-          ) {
-            throw new Error("My GitHub publication accepted workspace changed.");
-          }
-          return execution.updateHead(facts.headCommit);
-        },
-        complete: (_row, result) => execution.complete(result),
-        recordEffect: execution.recordEffect.bind(execution),
-        interrupt: execution.interrupt.bind(execution),
+        lastPublishedHead: row.head_commit,
+        confirmed:
+          row.workspace_tree && row.source_head_commit
+            ? { sourceHeadCommit: row.source_head_commit, workspaceTree: row.workspace_tree }
+            : undefined,
+        requesterProfileId: action.owner,
+        assertWorkflowChangesAllowed: assertCurrent,
+        recordHead: (facts) => execution.updateHead(facts.headCommit),
       });
+      return projectGitHubPublicationResult(
+        await execution.complete({
+          requestId: row.request_id,
+          status: "published",
+          url: published.url,
+          repository: row.repository,
+          branch: row.branch,
+          headCommit: published.headCommit,
+        }),
+      );
     } catch (error) {
-      try {
-        await execution.interrupt();
-      } catch {
-        /* Permanent deletion or a newer execution already fenced this operation. */
+      if (isAbortError(error) || error instanceof GitHubPublicationRecoveryPendingError) {
+        try {
+          await execution.interrupt();
+        } catch {}
+        throw error;
       }
-      throw error;
+      const failure = resolveGitHubPublicationFailure(error);
+      return projectGitHubPublicationResult(
+        await execution.complete({
+          requestId: row.request_id,
+          status: "failed",
+          code: failure.code,
+          message: "GitHub publication failed.",
+          nextAction: failure.nextAction,
+        }),
+      );
     } finally {
       active.delete(row.request_id);
     }
@@ -342,7 +354,6 @@ export function createPersonalGitHubPublicationCoordinator(
       action.assertCurrent();
       if (existing) {
         assertPersonalGitHubPublicationReplay(existing, input, selected);
-        action.assertCurrent();
         return (await status(existing, action, action)).result;
       }
       const bound = await bindPersonalGitHubPublicationSelection(action, selected, {
@@ -384,6 +395,7 @@ export function createPersonalGitHubPublicationCoordinator(
           identity_login: identity.account.login,
           title: input.title ?? null,
           body: input.body ?? null,
+          draft: input.draft ? 1 : 0,
           status: "requested",
           gateway_instance_id: instanceId,
           execution_id: null,
@@ -392,7 +404,7 @@ export function createPersonalGitHubPublicationCoordinator(
           branch: target.branch,
           base_branch: target.baseBranch,
           source_head_commit: snapshot.sourceHeadCommit,
-          source_index_tree: snapshot.sourceIndexTree,
+          source_index_tree: snapshot.workspaceTree,
           workspace_tree: snapshot.workspaceTree,
           head_commit: null,
           pull_request_url: null,
@@ -494,7 +506,7 @@ export function createPersonalGitHubPublicationCoordinator(
   };
   return {
     ...methods,
-    /** @deprecated Await personalStatusAsync; removed in the next Plugin SDK major. */
+    /** @deprecated Await personalStatusAsync; final compatibility day: 2026-12-31; removal in the first January 2027 stable release. */
     personalStatus(
       _action: PersonalGitHubAction,
       _session: SessionIdentity & { archivedAt?: number | null },
@@ -508,7 +520,7 @@ export function createPersonalGitHubPublicationCoordinator(
       });
       throw new Error("GitHub publication requires awaiting personalStatusAsync.");
     },
-    /** @deprecated Use requestPersonalForSessionV2; removed in the next Plugin SDK major. */
+    /** @deprecated Use requestPersonalForSessionV2; final compatibility day: 2026-12-31; removal in the first January 2027 stable release. */
     async requestPersonalForSession(
       _input: SessionGitHubPublishParams,
       _action: PersonalGitHubSessionAction,
@@ -523,7 +535,7 @@ export function createPersonalGitHubPublicationCoordinator(
         "GitHub publication requires requestPersonalForSessionV2 with a host-prepared V2 action.",
       );
     },
-    /** @deprecated Use confirmPersonalV2; removed in the next Plugin SDK major. */
+    /** @deprecated Use confirmPersonalV2; final compatibility day: 2026-12-31; removal in the first January 2027 stable release. */
     async confirmPersonal(
       _input: SessionGitHubConfirmParams,
       _action: PersonalGitHubSessionAction,

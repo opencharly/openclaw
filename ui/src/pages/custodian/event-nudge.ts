@@ -1,5 +1,7 @@
 import { asNullableRecord as asRecord } from "@openclaw/normalization-core/record-coerce";
-import { GatewayRequestError } from "../../api/gateway.ts";
+import { GatewayRequestError } from "../../api/gateway-connect-errors.ts";
+import type { GatewayBrowserClient } from "../../api/gateway.ts";
+import type { CustodianSessionVariant } from "./session-lifecycle.ts";
 
 export type CustodianEventNudge = {
   severity: 1 | 2 | 3;
@@ -10,6 +12,55 @@ export type CustodianEventNudge = {
 
 export type CustodianSendDelivery = "unsent" | "sent" | "received";
 export type CustodianSendOutcome = "sent" | "rejected" | "unknown";
+
+export type CustodianHealthNudgeSource = {
+  client: GatewayBrowserClient;
+  ownershipKey: string;
+  pending: boolean;
+};
+
+export function synchronizeCustodianHealthNudge(
+  owner: {
+    readonly activeVariant: CustodianSessionVariant;
+    readonly activeClient: GatewayBrowserClient | null;
+    eventNudge: CustodianEventNudge | null;
+    eventNudgeClosed: boolean;
+    healthNudgeSource: CustodianHealthNudgeSource | null;
+  },
+  ownershipKey: () => string,
+  notify: () => void,
+): void {
+  const client =
+    owner.activeVariant === "caretaker" && !owner.eventNudgeClosed ? owner.activeClient : null;
+  if (!client) {
+    owner.healthNudgeSource = null;
+    return;
+  }
+  const key = ownershipKey();
+  if (owner.healthNudgeSource?.client === client && owner.healthNudgeSource.ownershipKey === key) {
+    return;
+  }
+  const source = (owner.healthNudgeSource = { client, ownershipKey: key, pending: true });
+  void client
+    .request("health", {})
+    .then((payload) => {
+      if (
+        owner.healthNudgeSource !== source ||
+        !source.pending ||
+        owner.eventNudgeClosed ||
+        ownershipKey() !== key
+      ) {
+        return;
+      }
+      owner.eventNudge = classifyCustodianHealthNudge(payload);
+      notify();
+    })
+    .catch(() => {
+      if (owner.healthNudgeSource === source && source.pending) {
+        owner.healthNudgeSource = null;
+      }
+    });
+}
 
 export async function sendCustodianEventNudge(
   owner: {
@@ -116,8 +167,6 @@ function classifyChannelAccount(
       (lastStartAt === undefined || lastStopAt >= lastStartAt) &&
       reconnectAttempts < 10
     ) {
-      // server-channels only leaves this low-count, non-retrying shape after a clean/manual stop.
-      // A newer start timestamp means a pre-handoff startup failed after an earlier clean stop.
       return null;
     }
   }
@@ -168,8 +217,6 @@ export function classifyCustodianHealthNudge(payload: unknown): CustodianEventNu
           .map(asRecord)
           .filter((value) => value !== null)
       : [];
-    // The channel-level record duplicates the preferred account. Per-account
-    // rows are authoritative when present and may have different enabled state.
     const candidates = accountCandidates.length > 0 ? accountCandidates : [channel];
     for (const account of candidates) {
       const nudge = classifyChannelAccount(channelId, label, account);

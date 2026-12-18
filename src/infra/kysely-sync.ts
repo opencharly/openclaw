@@ -1,7 +1,14 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { toUSVString } from "node:util";
 import { toErrorObject } from "@openclaw/normalization-core/error-coercion";
-import type { Compilable, CompiledQuery, Kysely, QueryResult, RawBuilder } from "kysely";
+import type {
+  Compilable,
+  CompiledQuery,
+  Expression,
+  Kysely,
+  QueryResult,
+  RawBuilder,
+} from "kysely";
 import {
   InsertQueryNode,
   Kysely as KyselyInstance,
@@ -16,15 +23,20 @@ import {
   kyselyByDatabase,
   queryErrorHandlerByDatabase,
 } from "./kysely-sync-cache-state.js";
-import { isPostgresSqlConnection, type PostgresSqlConnection } from "./sql-connection.js";
+import {
+  isPostgresSqlConnection,
+  type EngineConnection,
+  type PostgresSqlConnection,
+} from "./sql-connection.js";
 import {
   OpenClawPostgresDialect,
+  sqliteNumberSetFragments,
   sqliteStringSetEntriesFragments,
   sqliteStringSetFragments,
 } from "./sql-query-compiler.js";
+import { stageSqliteTransactionState } from "./sqlite-post-commit.js";
 import { captureSqliteReaderOwner, retainSqliteReader } from "./sqlite-reader-lifecycle.js";
 
-// Node 24.20 and 26.6 fixed all() column counts after statement reprepare (nodejs/node#64219).
 const nodeVersion = parseNodeReleaseVersion(process.versions.node);
 const supportsRepreparedAll =
   !process.versions.bun &&
@@ -38,7 +50,6 @@ export {
 } from "./kysely-sync-cache-state.js";
 
 const compileOnlySqliteDialect = new SqliteDialect({
-  // The lazy database factory leaves compilation usable while direct execution fails fast.
   database: async () => {
     throw new Error(
       "getNodeSqliteKysely() returns a compile-only Kysely facade; use executeSqliteQuerySync() to execute node:sqlite queries.",
@@ -53,11 +64,18 @@ const compileOnlyPostgresDialect = new OpenClawPostgresDialect({
   },
 });
 
+let compileOnlyPostgresKysely: Kysely<unknown> | undefined;
+
+export function getCompileOnlyPostgresKysely<Database>(): Kysely<Database> {
+  compileOnlyPostgresKysely ??= new KyselyInstance({ dialect: compileOnlyPostgresDialect });
+  // SAFETY: this compile-only facade stores no rows; Database supplies the caller's schema types.
+  return compileOnlyPostgresKysely as Kysely<Database>;
+}
+
 export function getNodeSqliteKysely<Database>(
   db: DatabaseSync | PostgresSqlConnection,
 ): Kysely<Database>;
-// Keep the native signature last for existing callers deriving their handle type with Parameters.
-export function getNodeSqliteKysely<Database>(db: DatabaseSync): Kysely<Database>;
+export function getNodeSqliteKysely<Database>(db: EngineConnection): Kysely<Database>;
 export function getNodeSqliteKysely<Database>(
   db: DatabaseSync | PostgresSqlConnection,
 ): Kysely<Database> {
@@ -81,10 +99,7 @@ export function getNodeSqliteKysely<Database>(
   return kysely;
 }
 
-/** A single bound set avoids SQLite parameter and JS variadic-call limits. */
 export function encodeSqliteStringSet(values: readonly (string | null)[]): string {
-  // Keep node:sqlite's USV binding. SQLite 3.44 needs JSON5 \x00 to retain NUL;
-  // consuming escaped backslashes first preserves literal "\\u0000" keys.
   return JSON.stringify(
     values.map((value) => (value === null ? null : toUSVString(value))),
   ).replace(/\\(?:\\|u0000)/g, (escape) => (escape === "\\u0000" ? "\\x00" : escape));
@@ -95,9 +110,13 @@ export function sqliteStringSet(values: readonly string[]): RawBuilder<string> {
   return kyselySql<string>(sqliteStringSetFragments, encodeSqliteStringSet(values));
 }
 
-/** Expands encoded string tuples without adding one SQLite parameter per field. */
+export function sqliteNumberSet(values: readonly number[]): RawBuilder<number> {
+  /* kysely-allow-raw: JSON table-valued selection keeps one prepared statement across batch sizes. */
+  return kyselySql<number>(sqliteNumberSetFragments, JSON.stringify(values));
+}
+
 export function sqliteStringSetEntries(
-  encoded: string | RawBuilder<string>,
+  encoded: string | Expression<string>,
 ): RawBuilder<{ key: number; value: string | null }> {
   return kyselySql<{ key: number; value: string | null }>(sqliteStringSetEntriesFragments, encoded);
 }
@@ -105,9 +124,7 @@ export function sqliteStringSetEntries(
 function reportNodeSqliteKyselyQueryError(db: DatabaseSync, error: unknown): void {
   try {
     queryErrorHandlerByDatabase.get(db)?.(error);
-  } catch {
-    // Lifecycle cleanup must never replace the database error seen by the caller.
-  }
+  } catch {}
 }
 
 function releaseSqliteIterator(
@@ -128,7 +145,6 @@ function releaseSqliteIterator(
   }
 }
 
-/** Execute a compiled Kysely query synchronously against node:sqlite. */
 function executeCompiledSqliteQuerySync<Row>(
   db: DatabaseSync | PostgresSqlConnection,
   compiledQuery: CompiledQuery<Row>,
@@ -139,7 +155,6 @@ function executeCompiledSqliteQuerySync<Row>(
     const result = db.query(compiledQuery.sql, parameters);
     // SAFETY: the compiled Kysely query defines Row; the bridge preserves its selected column names.
     const rows = (firstRowOnly ? result.rows.slice(0, 1) : result.rows) as Row[];
-    // Unlike SQLite rowids, PostgreSQL insert identities must be requested with RETURNING.
     return result.columns.length > 0
       ? { rows }
       : { rows: [], numAffectedRows: BigInt(result.rowCount) };
@@ -149,21 +164,15 @@ function executeCompiledSqliteQuerySync<Row>(
     installStatementInvalidation(db);
     return executeWithCachedStatement(db, sql, parameters, (statement) => {
       if (firstRowOnly && SelectQueryNode.is(compiledQuery.query)) {
-        // get() reads columns after step/reprepare and resets the reader before returning.
-        // Raw SQL and writes still run to completion through the general executor.
         // SAFETY: the compiled Kysely selection defines the native result row shape.
         const row = statement.get(...parameters) as Row | undefined;
         return { rows: row === undefined ? [] : [row] };
       }
-      // SELECT already guarantees a reader; avoid allocating native column metadata
-      // just to classify it. Raw SQL and other roots still need native classification.
       if (SelectQueryNode.is(compiledQuery.query) || statement.columns().length > 0) {
         if (supportsRepreparedAll) {
           // SAFETY: the compiled Kysely query defines the native result row shape.
           return { rows: statement.all(...parameters) as Row[] };
         }
-        // Older Node all() snapshots the column count before SQLite can reprepare
-        // an expired statement. Eagerly consuming iterate() reads it after step.
         const iterator = statement.iterate(...parameters);
         const reader = retainSqliteReader(db, "kysely eager query");
         let failed = false;
@@ -185,9 +194,6 @@ function executeCompiledSqliteQuerySync<Row>(
         return { rows };
       }
 
-      // SQLite retains a connection-wide 64-bit last rowid even for UPDATE/DELETE.
-      // Request bigint results before executing so a valid write cannot fail while
-      // Node converts that retained identity to an unsafe JavaScript number.
       statement.setReadBigInts(true);
       let outcome: ReturnType<typeof statement.run>;
       try {
@@ -214,7 +220,6 @@ function executeCompiledSqliteQuerySync<Row>(
   }
 }
 
-/** Compile and execute a Kysely query synchronously. */
 export function executeSqliteQuerySync<Row>(
   db: DatabaseSync | PostgresSqlConnection,
   query: Compilable<Row>,
@@ -226,10 +231,9 @@ type SqliteQueryBindingBuilder<Params, Row> = (
   parameter: <Value extends SQLInputValue>(read: (params: Params) => Value) => RawBuilder<Value>,
 ) => Compilable<Row>;
 
-/** Cache compiled query functions or bundles by native connection. */
 export function createSqliteQueryCache<
   Queries extends object,
-  Connection extends DatabaseSync | PostgresSqlConnection = DatabaseSync,
+  Connection extends DatabaseSync | PostgresSqlConnection = EngineConnection,
 >(create: (database: Connection) => Queries): (database: Connection) => Queries {
   const queriesByDatabase = new WeakMap<Connection, Queries>();
   return (database) => {
@@ -242,7 +246,6 @@ export function createSqliteQueryCache<
   };
 }
 
-/** Compile fixed SQL and fresh bindings without taking ownership of a native statement. */
 export function compileSqliteQueryBindings<Params, Row = unknown>(
   build: SqliteQueryBindingBuilder<Params, Row>,
 ) {
@@ -250,21 +253,17 @@ export function compileSqliteQueryBindings<Params, Row = unknown>(
   const compiled = build((read) => {
     const marker = Symbol("sqlite-query-parameter");
     bindings.set(marker, read);
-    // Kysely preserves bound values in compiler order. Unique markers avoid
-    // positional assumptions and collisions with literal query parameters.
     /* kysely-allow-raw: a bound value expression, with no raw SQL or identifiers. */
     return kyselySql<ReturnType<typeof read>>`${marker}`;
   }).compile();
   const readers = compiled.parameters.map((value) => bindings.get(value) ?? (() => value));
   return {
     compiled,
-    // Keep bindings invocation-local: SQLite callbacks can re-enter the caller.
     // SAFETY: Kysely bindings pass through unchanged; node:sqlite validates their runtime types.
     bind: (params: Params) => readers.map((read) => read(params)) as SQLInputValue[],
   };
 }
 
-/** Compile a fixed query once; bind fresh values through the normal sync executor on each call. */
 export function prepareSqliteQuerySync<Params, Row = unknown>(
   db: DatabaseSync | PostgresSqlConnection,
   build: SqliteQueryBindingBuilder<Params, Row>,
@@ -273,7 +272,49 @@ export function prepareSqliteQuerySync<Params, Row = unknown>(
   return (params) => executeCompiledSqliteQuerySync(db, compiled, false, bind(params));
 }
 
-/** Compile a fixed first-row read once and bind fresh values on every execution. */
+export function prepareSqliteTerminalWrite<Params>(
+  db: DatabaseSync,
+  build: SqliteQueryBindingBuilder<Params, unknown>,
+): (params: Params) => void {
+  const { compiled, bind } = compileSqliteQueryBindings(build);
+  return (params) => {
+    const parameters = bind(params);
+    installStatementInvalidation(db);
+    try {
+      executeWithCachedStatement(
+        db,
+        compiled.sql,
+        parameters,
+        (statement) => {
+          statement.setReadBigInts(true);
+          statement.run(...parameters);
+        },
+        (release) => {
+          let released = false;
+          const finish = () => {
+            if (!released) {
+              released = true;
+              release();
+            }
+          };
+          if (
+            !stageSqliteTransactionState(db, {
+              commit: finish,
+              rollback: finish,
+              invalidate: finish,
+            })
+          ) {
+            throw new Error("Terminal SQLite writes require an owning publication scope");
+          }
+        },
+      );
+    } catch (error) {
+      reportNodeSqliteKyselyQueryError(db, error);
+      throw error;
+    }
+  };
+}
+
 export function prepareSqliteQueryTakeFirstSync<Params, Row = unknown>(
   db: DatabaseSync | PostgresSqlConnection,
   build: SqliteQueryBindingBuilder<Params, Row>,
@@ -282,7 +323,6 @@ export function prepareSqliteQueryTakeFirstSync<Params, Row = unknown>(
   return (params) => executeCompiledSqliteQuerySync<Row>(db, compiled, true, bind(params)).rows[0];
 }
 
-/** Compile once and capture fresh bindings before lazily opening each private iterator. */
 export function prepareSqliteQueryIterator<Params, Row = unknown>(
   db: DatabaseSync | PostgresSqlConnection,
   build: SqliteQueryBindingBuilder<Params, Row>,
@@ -296,13 +336,11 @@ export function prepareSqliteQueryIterator<Params, Row = unknown>(
   };
 }
 
-/** Compile and lazily iterate a Kysely query synchronously against node:sqlite. */
 export function iterateSqliteQuerySync<Row>(
   db: DatabaseSync | PostgresSqlConnection,
   query: Compilable<Row>,
 ): IterableIterator<Row> {
   if (isPostgresSqlConnection(db)) {
-    // The pilot buffers one result; server-side cursor ownership is outside its scope.
     return (function* () {
       yield* executeCompiledSqliteQuerySync(db, query.compile()).rows;
     })();
@@ -310,15 +348,27 @@ export function iterateSqliteQuerySync<Row>(
   const owner = captureSqliteReaderOwner();
   return (function* () {
     const compiledQuery = query.compile();
+    const parameters = compiledQuery.parameters as SQLInputValue[];
+    let releaseStatement: (() => void) | undefined;
     try {
-      // Iterators keep statement state across yields. A private statement prevents
-      // nested iteration of identical SQL from resetting an earlier iterator.
-      const statement = db.prepare(compiledQuery.sql);
-      if (!SelectQueryNode.is(compiledQuery.query) && statement.columns().length === 0) {
+      installStatementInvalidation(db);
+      const iterator = executeWithCachedStatement(
+        db,
+        compiledQuery.sql,
+        parameters,
+        (statement) => {
+          if (!SelectQueryNode.is(compiledQuery.query) && statement.columns().length === 0) {
+            return undefined;
+          }
+          return statement.iterate(...parameters);
+        },
+        (release) => {
+          releaseStatement = release;
+        },
+      );
+      if (!iterator) {
         return;
       }
-      const parameters = compiledQuery.parameters as SQLInputValue[];
-      const iterator = statement.iterate(...parameters);
       const reader = retainSqliteReader(db, "kysely iterator", owner);
       let failed = false;
       try {
@@ -335,11 +385,12 @@ export function iterateSqliteQuerySync<Row>(
     } catch (error) {
       reportNodeSqliteKyselyQueryError(db, error);
       throw error;
+    } finally {
+      releaseStatement?.();
     }
   })();
 }
 
-/** Execute a Kysely query synchronously and return its first row. */
 export function executeSqliteQueryTakeFirstSync<Row>(
   db: DatabaseSync | PostgresSqlConnection,
   query: Compilable<Row>,

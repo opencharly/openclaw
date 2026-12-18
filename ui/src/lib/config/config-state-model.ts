@@ -13,16 +13,27 @@ export type ConfigAutoSaveStatus =
   | "idle"
   | "saving"
   | "saved"
+  | "deferred"
   | "rejected"
   | "error"
+  | "unconfirmed"
   | "conflict"
   | "paused";
+
+export type ConfigSaveFailureStatus = "error" | "rejected" | "recovery" | "deferred";
+
+export function isConfigSaveFailureStatus(
+  state: string | undefined,
+): state is ConfigSaveFailureStatus {
+  return state === "error" || state === "rejected" || state === "recovery" || state === "deferred";
+}
 
 type RuntimeConfigGatewaySnapshot = {
   client: GatewayBrowserClient | null;
   phase: ApplicationGatewayPhase;
   sessionKey: string;
   hello?: GatewayHelloOk | null;
+  pluginCapabilities?: { generation?: number } | null;
 };
 
 const initialConfigValue = <T>(value: T): T => value;
@@ -39,6 +50,7 @@ export function createInitialConfigState(
     connected: snapshot?.phase === "connected",
     applySessionKey: snapshot?.sessionKey ?? "main",
     configLoading: false,
+    configReadFailed: false,
     configRaw: "{\n}\n",
     configRawOriginal: "",
     configRawOriginalParsed: initialConfigValue<Record<string, unknown> | null>(null),
@@ -48,8 +60,13 @@ export function createInitialConfigState(
     configSaving: false,
     configApplying: false,
     configAutoSaveStatus: initialConfigValue<ConfigAutoSaveStatus>("idle"),
+    configAutoSaveScheduled: false,
     configRecoveryError: initialConfigValue<string | null>(null),
     configNeedsApply: false,
+    configApplyPromptHeld: false,
+    configApplyPromptAfter: 0,
+    configSaveReceipts: 0,
+    configSavedNotice: false,
     configSnapshot: initialConfigValue<ConfigSnapshot | null>(null),
     configDraftBaseHash: initialConfigValue<string | null>(null),
     configSchema: initialConfigValue<unknown>(null),
@@ -73,18 +90,26 @@ export type RuntimeConfigState = Omit<
     chatError?: string | null;
   };
 
-const requestVersionsByState = new WeakMap<
-  RuntimeConfigState,
-  { config: number; schema: number }
->();
+const CONFIG_APPLY_PROMPT_GRACE_MS = 2_000;
+
+export function markConfigAwaitingApply(state: RuntimeConfigState) {
+  state.configNeedsApply = true;
+  state.configApplyPromptAfter = Date.now() + CONFIG_APPLY_PROMPT_GRACE_MS;
+  state.configApplyPromptHeld = state.configSnapshot?.appliedConfigHash !== undefined;
+}
+
+const requestVersionsByState = new WeakMap<RuntimeConfigState, number>();
 const connectionEpochsByState = new WeakMap<object, number>();
 const staleConfigSnapshots = new WeakSet<object>();
+export type ConfigReadResult = Result<void, string> & { denied?: boolean };
+
 export type ConfigRead = {
   version: number;
   client: GatewayBrowserClient;
   connectionEpoch: number;
-  completion: Deferred<Result<void, string>>;
-  invalidated: Deferred<Result<void, string>>;
+  completion: Deferred<ConfigReadResult>;
+  invalidated: Deferred<ConfigReadResult>;
+  settled: Promise<ConfigReadResult>;
 };
 const configReadsByState = new WeakMap<object, ConfigRead>();
 
@@ -102,14 +127,16 @@ export function beginConfigRead(
   state: RuntimeConfigState,
   client: GatewayBrowserClient,
 ): ConfigRead {
+  const completion = createDeferredCore<ConfigReadResult>();
+  const invalidated = createDeferredCore<ConfigReadResult>();
   const read: ConfigRead = {
-    version: nextRequestVersion(state, "config"),
+    version: nextRequestVersion(state),
     client,
     connectionEpoch: currentConfigConnectionEpoch(state),
-    completion: createDeferredCore(),
-    invalidated: createDeferredCore(),
+    completion,
+    invalidated,
+    settled: Promise.race([completion.promise, invalidated.promise]),
   };
-  // Register before request dispatch can synchronously start a successor read.
   configReadsByState.set(state, read);
   return read;
 }
@@ -128,19 +155,11 @@ export type ConfigGatewayClient = {
   request<T = unknown>(method: string, params?: unknown): Promise<T>;
 };
 
-type ConfigConnectionState = {
-  client: ConfigGatewayClient | null;
-  connected: boolean;
-};
-
-export function nextRequestVersion(state: RuntimeConfigState, key: "config" | "schema"): number {
-  if (key === "config") {
-    invalidateConfigRead(state);
-  }
-  const current = requestVersionsByState.get(state) ?? { config: 0, schema: 0 };
-  const next = { ...current, [key]: current[key] + 1 };
+export function nextRequestVersion(state: RuntimeConfigState): number {
+  invalidateConfigRead(state);
+  const next = (requestVersionsByState.get(state) ?? 0) + 1;
   requestVersionsByState.set(state, next);
-  return next[key];
+  return next;
 }
 
 export function clearConfigRequestVersions(state: RuntimeConfigState): void {
@@ -164,7 +183,7 @@ export function invalidateConfigConnection(state: object): void {
 }
 
 export function isCurrentConfigConnection(
-  state: ConfigConnectionState,
+  state: { client: ConfigGatewayClient | null; connected: boolean },
   client: ConfigGatewayClient,
   connectionEpoch: number,
 ): boolean {
@@ -177,14 +196,13 @@ export function isCurrentConfigConnection(
 
 export function isCurrentRequest(
   state: RuntimeConfigState,
-  key: "config" | "schema",
   version: number,
   client: GatewayBrowserClient,
   connectionEpoch: number,
 ): boolean {
   return (
     isCurrentConfigConnection(state, client, connectionEpoch) &&
-    requestVersionsByState.get(state)?.[key] === version
+    requestVersionsByState.get(state) === version
   );
 }
 
@@ -206,13 +224,12 @@ export function currentConfigObject(
     : null;
 }
 
-/** Read-only display facts cannot become an editor's base or write revision. */
+export function currentSavedConfig(state: RuntimeConfigState): Record<string, unknown> | null {
+  return !staleConfigSnapshots.has(state) ? asConfigRecord(state.configSnapshot?.config) : null;
+}
+
 export function currentDisplayConfig(state: RuntimeConfigState): Record<string, unknown> | null {
-  return (
-    (!staleConfigSnapshots.has(state) ? asConfigRecord(state.configSnapshot?.config) : null) ??
-    state.bootstrapConfig ??
-    null
-  );
+  return currentSavedConfig(state) ?? state.bootstrapConfig ?? null;
 }
 
 export function currentDisplayRuntimeConfig(
@@ -223,6 +240,13 @@ export function currentDisplayRuntimeConfig(
     state.bootstrapConfig ??
     null
   );
+}
+
+export function currentDisplaySpeechConfig(
+  state: RuntimeConfigState,
+): Record<string, unknown> | null {
+  const snapshot = !staleConfigSnapshots.has(state) ? state.configSnapshot : null;
+  return snapshot?.runtimeConfig ?? snapshot?.config ?? state.bootstrapConfig ?? null;
 }
 export type AgentConfigEntryTarget = {
   path: ["agents", "entries", string];

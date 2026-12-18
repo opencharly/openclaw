@@ -1,3 +1,5 @@
+import { focusProgrammatically } from "../lib/programmatic-focus.ts";
+import { listen } from "../lib/reactive/listener.ts";
 import { hideOverlayAnchor, showOverlayAnchor } from "./overlay-anchor.ts";
 import {
   containsComposed,
@@ -12,6 +14,7 @@ import {
 import type {
   Overlay,
   OverlayFocusIntent,
+  OverlayLifecycleEvent,
   OverlayNativeAdapter,
   OverlayOptions,
   OverlayPhase,
@@ -47,6 +50,7 @@ export function createOverlay(
   let returnTarget: HTMLElement | undefined;
   let registry: OverlayRegistry;
   let unregister: (() => void) | undefined;
+  let surfaceListeners: Array<() => void> = [];
   let releaseOcclusion: (() => void) | undefined;
   let opened = false;
   let phase: OverlayPhase = "hidden";
@@ -77,10 +81,10 @@ export function createOverlay(
     if (event.target !== surface) {
       return;
     }
+    refreshRegistry();
     if (event.newState === "open") {
       registry.nativeOrder.set(api, ++registry.nextOrder);
     }
-    // A coalesced native close/open must not inherit children from the old opening.
     children.forEach((child) => child.retire());
     if (event.newState === "closed") {
       surface.inert = true;
@@ -143,7 +147,7 @@ export function createOverlay(
       try {
         children.forEach((child) => child.retire());
         if (opened && surface.isConnected) {
-          surface.dispatchEvent(new CustomEvent("overlay-hide", { bubbles: true, composed: true }));
+          dispatchLifecycleEvent("overlay-hide");
         }
       } finally {
         notifyingRetirement = false;
@@ -186,14 +190,11 @@ export function createOverlay(
         generation += 1;
       }
       surface = node;
-      registry = registryFor(node.ownerDocument);
-      unregister = registerOverlay(registry, api, {
-        options,
-        valid,
-        elements: ownedElements,
-      });
-      node.addEventListener("beforetoggle", beforeToggle);
-      node.addEventListener("toggle", nativeToggle);
+      refreshRegistry(true);
+      surfaceListeners = [
+        listen(node, "beforetoggle", { handleEvent: beforeToggle }),
+        listen(node, "toggle", nativeToggle),
+      ];
       setPhase("hidden");
       refreshOverlayRoots(registry, api);
       if (!disposed) {
@@ -246,10 +247,8 @@ export function createOverlay(
       if (disposed || !surface) {
         return false;
       }
+      refreshRegistry();
       refreshOverlayRoots(registry, api);
-      if (disposed) {
-        return false;
-      }
       if (notifyingRetirement || (next && !valid())) {
         return !next;
       }
@@ -279,11 +278,7 @@ export function createOverlay(
         }
         const target = returnTarget ?? trigger;
         if (focus === "return" && target?.isConnected) {
-          if (options.onReturnFocus) {
-            options.onReturnFocus(target);
-          } else {
-            target.focus({ preventScroll: true });
-          }
+          focusProgrammatically(target, { preventScroll: true });
         }
         return true;
       }
@@ -432,7 +427,6 @@ export function createOverlay(
       if (next) {
         native.show(surface, trigger);
       } else {
-        options.beforeNativeHide?.();
         native.hide(surface);
       }
     } catch (error) {
@@ -446,6 +440,22 @@ export function createOverlay(
       nativeMutation = false;
     }
     return native.isOpen(surface) === next;
+  }
+  function refreshRegistry(rebind = false) {
+    const next = registryFor(surface.ownerDocument);
+    if (next === registry && !rebind) {
+      return;
+    }
+    if (registry) {
+      removeFromStack();
+      unregister?.();
+    }
+    registry = next;
+    unregister = registerOverlay(registry, api, { options, valid, elements: ownedElements });
+    if (opened) {
+      registry.nativeOrder.set(api, ++registry.nextOrder);
+      registry.stack.push(api);
+    }
   }
   function removeFromStack() {
     const index = registry.stack.indexOf(api);
@@ -480,10 +490,17 @@ export function createOverlay(
     }
     listeners.forEach((listener) => listener(next));
   }
-  function propose(name: string) {
+  function dispatchLifecycleEvent(type: OverlayLifecycleEvent, cancelable = false) {
+    if (options.dispatchLifecycleEvent) {
+      return options.dispatchLifecycleEvent(type, cancelable);
+    }
+    const before = type === "overlay-show" || type === "overlay-hide";
     return surface.dispatchEvent(
-      new CustomEvent(name, { bubbles: true, composed: true, cancelable: true }),
+      new CustomEvent(type, { bubbles: before, composed: before, cancelable }),
     );
+  }
+  function propose(type: "overlay-show" | "overlay-hide") {
+    return dispatchLifecycleEvent(type, true);
   }
   function pendingPresentation() {
     return surface.getAnimations().filter((animation) => {
@@ -512,7 +529,6 @@ export function createOverlay(
       if (token !== generation || disposed) {
         return;
       }
-      // An unrelated spinner must not prevent the overlay from settling forever.
       const animations = pendingPresentation();
       void Promise.allSettled(animations.map((animation) => animation.finished)).then(() => {
         if (
@@ -532,7 +548,6 @@ export function createOverlay(
             }
             return;
           }
-          // Native close can start a fresh exit after an interrupted entry settles.
           if (!native.isOpen(surface) && hasPendingPresentation()) {
             complete(false, token);
             return;
@@ -542,22 +557,22 @@ export function createOverlay(
           return;
         }
         setPhase(next ? "open" : "hidden");
-        surface.dispatchEvent(new CustomEvent(next ? "overlay-after-show" : "overlay-after-hide"));
+        dispatchLifecycleEvent(next ? "overlay-after-show" : "overlay-after-hide");
       });
     });
   }
   function nativeToggle() {
-    // Synchronous native autofocus must not publish this request halfway through admission.
     if (!surface || nativeMutation) {
       return;
     }
+    refreshRegistry();
     const next = native.isOpen(surface);
-    // Accepted close authority is already false while its finite exit still
-    // needs the native top layer. Reconciliation must not turn that into a reopen.
     if (phase === "closing" && !opened && next) {
       return;
     }
-    surface.inert = !next;
+    if (surface.inert !== !next) {
+      surface.inert = !next;
+    }
     if (next === opened) {
       return;
     }
@@ -568,7 +583,6 @@ export function createOverlay(
     const token = ++generation;
     publish(next);
     complete(next, token);
-    // A later beforetoggle listener can admit a child after early retirement.
     if (!next) {
       children.forEach((child) => child.retire());
     }
@@ -577,8 +591,7 @@ export function createOverlay(
     if (native.isOpen(surface)) {
       setNativeOpen(false);
     }
-    surface.removeEventListener("beforetoggle", beforeToggle);
-    surface.removeEventListener("toggle", nativeToggle);
+    surfaceListeners.forEach((stop) => stop());
     if (frame !== undefined) {
       surface.ownerDocument.defaultView?.cancelAnimationFrame(frame);
       frame = undefined;

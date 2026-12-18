@@ -1,9 +1,5 @@
-// Per-dispatch settled-delivery ledger (#114768). Answers "did this turn produce
-// a visible message" from transport settlement, not queue/route admission. Every
-// dispatcher send in the dispatch pipeline uses the shared send operation and every
-// routed transport result is recorded, so no delivery lane can bypass the
-// no-visible-reply fallback gate with a fresh inference flag.
 import { hasOutboundReplyContent } from "openclaw/plugin-sdk/reply-payload";
+import { raceWithTimeout } from "../../../packages/retry/src/index.js";
 import type { ReplyDeliveryState } from "../../agents/reply-completion.js";
 import type { OutboundPayloadPlan } from "../../infra/outbound/reply-payload-parts.js";
 import { isReplyPayloadTerminalContent, type ReplyPayload } from "../reply-payload.js";
@@ -23,8 +19,6 @@ import type {
   ReplyDispatcher,
 } from "./reply-dispatcher.types.js";
 
-// Failsafe for transports that never settle: the completion barrier bounds
-// delivery waits at the operation layer, and finalization must not out-wait it.
 const SETTLE_QUEUED_TIMEOUT_MS = 30_000;
 
 const RAW_REPLY_SEND_METHODS = {
@@ -33,7 +27,7 @@ const RAW_REPLY_SEND_METHODS = {
   final: "sendFinalReply",
 } as const;
 
-type LedgerQueuedSend = {
+export type LedgerQueuedSend = {
   queued: boolean;
   outcome?: Promise<ReplyDispatchDeliveryOutcome>;
   hasPendingDelivery?: () => boolean;
@@ -82,7 +76,9 @@ export function createReplyTurnLedger(dispatcher: ReplyDispatcher) {
       return;
     }
     outcomes.add(outcome);
-    if (kind === "tool" || !isReplyPayloadTerminalContent(payload)) {
+    const terminalFailureNotice =
+      kind === "final" && payload.isError === true && payload.isStatusNotice === true;
+    if (kind === "tool" || (!isReplyPayloadTerminalContent(payload) && !terminalFailureNotice)) {
       return;
     }
     if (outcome === "delivered" && !pending) {
@@ -111,8 +107,6 @@ export function createReplyTurnLedger(dispatcher: ReplyDispatcher) {
       return { queued: false };
     }
     if (!capture || !capture.isTracked()) {
-      // Missing or copy-lost receipts prove admission, not non-delivery.
-      // Retain uncertainty so a terminal reply cannot be sent twice.
       recordDelivery(kind, payload, "failed-deliver", false);
       return { queued: true };
     }
@@ -140,46 +134,39 @@ export function createReplyTurnLedger(dispatcher: ReplyDispatcher) {
         result.queueCustody === "held" || result.ambiguous === true || outcome === "recovery-owned",
       );
     },
-    // Only settlement proves visibility after beforeDeliver hooks and transport delivery.
     async settleQueued(abortSignal?: AbortSignal): Promise<LedgerSettleResult> {
       if (abortSignal?.aborted) {
         return "aborted";
       }
-      const deadline = new AbortController();
-      const timer = setTimeout(() => deadline.abort(), SETTLE_QUEUED_TIMEOUT_MS);
-      timer.unref?.();
-      try {
-        const receipt = await waitForReplyDispatcherIdle(
-          dispatcher,
-          abortSignal ? AbortSignal.any([abortSignal, deadline.signal]) : deadline.signal,
-        );
-        if (abortSignal?.aborted) {
-          return "aborted";
-        }
-        if (deadline.signal.aborted) {
-          return "timed-out";
-        }
-        if (dispatcher.supportsSettledReceipt === true && receipt) {
-          for (const counts of Object.values(receipt.counts)) {
-            if (counts.delivered > 0) {
-              outcomes.add("delivered");
-            }
-            if (counts.failedAfterSend > 0) {
-              outcomes.add("failed-deliver");
-            }
+      const receipt = await raceWithTimeout(
+        () => waitForReplyDispatcherIdle(dispatcher),
+        SETTLE_QUEUED_TIMEOUT_MS,
+        () => "timed-out" as const,
+        { ref: false, signal: abortSignal, onAbort: () => "aborted" as const },
+      );
+      if (abortSignal?.aborted) {
+        return "aborted";
+      }
+      if (receipt === "timed-out" || receipt === "aborted") {
+        return receipt;
+      }
+      if (dispatcher.supportsSettledReceipt === true && receipt) {
+        for (const counts of Object.values(receipt.counts)) {
+          if (counts.delivered > 0) {
+            outcomes.add("delivered");
+          }
+          if (counts.failedAfterSend > 0) {
+            outcomes.add("failed-deliver");
           }
         }
-        pendingDelivery ||= receipt?.hasPendingDelivery === true;
-        return "settled";
-      } finally {
-        clearTimeout(timer);
       }
+      pendingDelivery ||= receipt?.hasPendingDelivery === true;
+      return "settled";
     },
     mayHaveDelivered,
     hasObservedDelivery: () => outcomes.has("delivered"),
     canAttemptFallback: () =>
       !mayHaveDelivered() && !pendingDelivery && !outcomes.has("recovery-owned"),
-    hasPendingDelivery: () => pendingDelivery,
     resolveTerminalDelivery: () => terminalDelivery,
   };
 }

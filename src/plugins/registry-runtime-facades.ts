@@ -1,6 +1,5 @@
 import type { PluginRuntime } from "./runtime/types.js";
 
-/** One namespace projection belongs to its runtime source, not the invocation reading it. */
 function createRuntimeFacade<T extends { [K in keyof T]: (...args: never[]) => unknown }>(
   invoke: <TResult>(run: () => TResult) => TResult,
   methods: readonly (keyof T)[],
@@ -41,6 +40,7 @@ export function createPluginRuntimeFacades(invokeSelectedRuntime: <T>(run: () =>
     ]),
     webSearch: createRuntimeFacade<PluginRuntime["webSearch"]>(invokeSelectedRuntime, [
       "listProviders",
+      "listProvidersAsync",
       "search",
     ]),
     tts: createRuntimeFacade<PluginRuntime["tts"]>(invokeSelectedRuntime, [

@@ -1,10 +1,5 @@
-// Gateway miscellaneous tests cover shared utility edges around control UI,
-// proxy state, node command policy, and server helper behavior.
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs/promises";
-import type { IncomingMessage, ServerResponse } from "node:http";
-import * as os from "node:os";
-import * as path from "node:path";
 import { beforeAll, beforeEach, describe, expect, it, test, vi } from "vitest";
 import {
   GATEWAY_CLIENT_CAPS,
@@ -17,7 +12,6 @@ import {
   stopActiveManagedProxyRegistration,
 } from "../infra/net/proxy/active-proxy-state.js";
 import { defaultVoiceWakeTriggers } from "../infra/voicewake.js";
-import { handleControlUiHttpRequest } from "./control-ui.js";
 import {
   DEFAULT_DANGEROUS_NODE_COMMANDS,
   resolveNodeCommandAllowlist,
@@ -30,15 +24,6 @@ import type * as GatewayMethodTypes from "./server-methods/types.js";
 import { normalizeVoiceWakeTriggers } from "./server-utils.js";
 import { GatewayClientRegistry } from "./server/client-registry.js";
 import type { GatewayWsClient } from "./server/ws-types.js";
-
-function makeControlUiResponse() {
-  const res = {
-    statusCode: 200,
-    setHeader: vi.fn(),
-    end: vi.fn(),
-  } as unknown as ServerResponse;
-  return { res };
-}
 
 const wsMockState = vi.hoisted(() => ({
   last: null as {
@@ -84,42 +69,6 @@ describe("GatewayClient", () => {
     delete process.env["HTTPS_PROXY"];
   });
 
-  async function withControlUiRoot(
-    params: { faviconSvg?: string; indexHtml?: string },
-    run: (tmp: string) => Promise<void>,
-  ) {
-    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-ui-"));
-    try {
-      await fs.writeFile(path.join(tmp, "index.html"), params.indexHtml ?? "<html></html>\n");
-      if (typeof params.faviconSvg === "string") {
-        await fs.writeFile(path.join(tmp, "favicon.svg"), params.faviconSvg);
-      }
-      await run(tmp);
-    } finally {
-      await fs.rm(tmp, { recursive: true, force: true });
-    }
-  }
-
-  async function expectControlUiStatus(
-    tmp: string,
-    params: { url: string; method?: string; statusCode: number },
-  ) {
-    const { res } = makeControlUiResponse();
-    const handled = await handleControlUiHttpRequest(
-      {
-        url: params.url,
-        method: params.method ?? "GET",
-        headers: { host: "gateway.example.test" },
-      } as IncomingMessage,
-      res,
-      { root: { kind: "resolved", path: tmp } },
-    );
-    expect(handled).toBe(true);
-    expect(res.statusCode, `expected ${params.statusCode} for ${params.url}`).toBe(
-      params.statusCode,
-    );
-  }
-
   function startGatewayClient(params: { url: string; tlsFingerprint?: string }) {
     const client = new GatewayClient({ ...params, deviceIdentity: null });
     client.start();
@@ -137,7 +86,7 @@ describe("GatewayClient", () => {
   }
 
   function registerGatewayOnlyProxy() {
-    return registerActiveManagedProxyUrl(new URL("http://127.0.0.1:3128"), "gateway-only");
+    return registerActiveManagedProxyUrl(new URL("http://127.0.0.1:3128"));
   }
 
   test("uses the admitted pairing identity for shared-auth connect failures", async () => {
@@ -172,36 +121,6 @@ describe("GatewayClient", () => {
     } finally {
       stopActiveManagedProxyRegistration(registration);
     }
-  });
-
-  it("returns 404 for missing static assets with query strings", async () => {
-    await withControlUiRoot({ faviconSvg: "<svg/>" }, async (tmp) => {
-      await expectControlUiStatus(tmp, { url: "/webchat/favicon.svg?v=1", statusCode: 404 });
-    });
-  });
-
-  it("HEAD returns 404 for missing static assets consistent with GET", async () => {
-    await withControlUiRoot({}, async (tmp) => {
-      await expectControlUiStatus(tmp, {
-        url: "/webchat/favicon.svg",
-        method: "HEAD",
-        statusCode: 404,
-      });
-    });
-  });
-
-  it("serves SPA fallback for dotted path segments that are not static assets", async () => {
-    await withControlUiRoot({}, async (tmp) => {
-      for (const route of ["/webchat/user/jane.doe", "/webchat/v2.0", "/settings/v1.2"]) {
-        await expectControlUiStatus(tmp, { url: route, statusCode: 200 });
-      }
-    });
-  });
-
-  it("serves SPA fallback for .html paths that do not exist on disk", async () => {
-    await withControlUiRoot({}, async (tmp) => {
-      await expectControlUiStatus(tmp, { url: "/webchat/foo.html", statusCode: 200 });
-    });
   });
 });
 
@@ -335,6 +254,43 @@ function broadcastChatClassEvents(
 }
 
 describe("gateway broadcaster", () => {
+  it("keeps diagnostic health details on demand only for negotiated summary clients", () => {
+    const sockets = Array.from({ length: 4 }, () => makeRecordingSocket());
+    const clients = new GatewayClientRegistry(
+      sockets.map((socket, index) => {
+        const client = makeOperatorWsClient(`health-${index}`, socket, ["operator.read"]);
+        client.connect.caps = index % 2 === 0 ? ["health-summary"] : [];
+        return client;
+      }),
+    );
+    const { broadcast } = createGatewayBroadcaster({ clients });
+    const summary = {
+      ok: true,
+      ts: 123,
+      channels: { telegram: { connected: false, lastError: "Synthetic disconnect" } },
+      channelLabels: { telegram: "Telegram" },
+      configReload: { hotReloadStatus: "active" },
+    };
+    const full = {
+      ...summary,
+      agents: [{ agentId: "main", heartbeat: { prompt: "Synthetic heartbeat instructions" } }],
+      sessions: { path: "", count: 5000, recent: [] },
+    };
+    broadcast("health", full, { stateVersion: { health: 7 } });
+    for (const [index, socket] of sockets.entries()) {
+      expect(socket.sent).toEqual([
+        expect.objectContaining({
+          event: "health",
+          seq: 1,
+          stateVersion: { health: 7 },
+          payload: index % 2 === 0 ? summary : full,
+        }),
+      ]);
+    }
+    expect(full.agents).toHaveLength(1);
+    expect(full.sessions.count).toBe(5000);
+  });
+
   it("exposes current buffered bytes for a targeted connection", () => {
     const socket = makeRecordingSocket();
     socket.bufferedAmount = 1234;
@@ -386,8 +342,6 @@ describe("gateway broadcaster", () => {
 
     broadcastToConnIds("tick", { ts: 1 }, new Set(["c-seq"]));
     broadcast("heartbeat", { ts: 2 });
-    // A slow-consumer drop between targeted sends must consume a sequence
-    // number: the next delivered frame exposes the loss to gap detection.
     socket.bufferedAmount = MAX_BUFFERED_BYTES + 1;
     broadcastToConnIds("tick", { ts: 3 }, new Set(["c-seq"]), { dropIfSlow: true });
     expect(socket.close).not.toHaveBeenCalled();
@@ -620,14 +574,8 @@ describe("gateway broadcaster", () => {
     });
     broadcast("unknown.future.event", { hidden: true });
 
-    expectSentEvents(pairingSocket, [
-      "heartbeat",
-      "health",
-      "tick",
-      "shutdown",
-      "update.available",
-    ]);
-    expectSentEvents(nodeSocket, ["heartbeat", "health", "tick", "shutdown", "update.available"]);
+    expectSentEvents(pairingSocket, ["health", "tick", "shutdown", "update.available"]);
+    expectSentEvents(nodeSocket, ["health", "tick", "shutdown", "update.available"]);
     expectSentEvents(readSocket, [
       "cron",
       "voicewake.changed",
@@ -639,14 +587,7 @@ describe("gateway broadcaster", () => {
       "shutdown",
       "update.available",
     ]);
-    expectSentEvents(talkSocket, [
-      "talk.mode",
-      "heartbeat",
-      "health",
-      "tick",
-      "shutdown",
-      "update.available",
-    ]);
+    expectSentEvents(talkSocket, ["talk.mode", "health", "tick", "shutdown", "update.available"]);
     const writeVisibleEvents = [
       "cron",
       "talk.mode",
@@ -661,6 +602,27 @@ describe("gateway broadcaster", () => {
     ];
     expectSentEvents(writeSocket, writeVisibleEvents);
     expectSentEvents(adminSocket, writeVisibleEvents);
+  });
+
+  it.each([
+    { scope: "operator.admin", optedIn: true, seesId: true },
+    { scope: "operator.admin", optedIn: false, seesId: false },
+    { scope: "operator.read", optedIn: true, seesId: false },
+  ])("projects update restart correlation for $scope (opted in: $optedIn)", (entry) => {
+    const socket = makeRecordingSocket();
+    const client = makeOperatorWsClient("c-update", socket, [entry.scope]);
+    if (entry.optedIn) {
+      client.connect.caps = ["shutdown-update-run-id"];
+    }
+    const { broadcast } = createGatewayBroadcaster({
+      clients: new GatewayClientRegistry([client]),
+    });
+    const notice = { reason: "gateway restarting", restartExpectedMs: 1500 };
+    const updateRunId = "f26dc4be-a0cb-43f9-a051-c33cab975ac4";
+    broadcast("shutdown", { ...notice, updateRunId });
+
+    expectSentEvents(socket, ["shutdown"]);
+    expect(socket.sent[0]?.payload).toEqual(entry.seesId ? { ...notice, updateRunId } : notice);
   });
 
   it("keeps event seq contiguous per receiving client when scoped events are filtered", () => {
@@ -683,10 +645,11 @@ describe("gateway broadcaster", () => {
     broadcast("heartbeat", { ts: 1 });
     broadcast("chat.side_result", chatSideResultPayload());
     broadcast("tick", { ts: 2 });
+    broadcast("shutdown", { reason: "restart" });
 
     expect(sentEventSeq(pairingSocket)).toEqual([
-      ["heartbeat", 1],
-      ["tick", 2],
+      ["tick", 1],
+      ["shutdown", 2],
     ]);
     expect(sentEventSeq(readSocket)).toEqual([
       ["chat", 1],
@@ -695,6 +658,7 @@ describe("gateway broadcaster", () => {
       ["heartbeat", 4],
       ["chat.side_result", 5],
       ["tick", 6],
+      ["shutdown", 7],
     ]);
   });
 
@@ -785,7 +749,6 @@ describe("late-arriving invoke results", () => {
       const [ok, rawPayload, error] = respond.mock.lastCall ?? [];
       const payload = rawPayload as { ok?: boolean; ignored?: boolean } | undefined;
 
-      // Late-arriving results return success instead of error to reduce log noise.
       expect(ok).toBe(true);
       expect(error).toBeUndefined();
       expect(payload?.ok).toBe(true);
@@ -859,7 +822,7 @@ describe("resolveNodeCommandAllowlist", () => {
       },
     );
 
-    expectDenied(allow, ["canvas.present", "canvas.a2ui.pushJSONL"]);
+    expectDenied(allow, ["canvas.present"]);
     expectAllowed(allow, [
       "camera.list",
       "location.get",

@@ -1,7 +1,7 @@
 import { availableParallelism } from "node:os";
+import { resolveSqliteInspectionSignal } from "../infra/sqlite-readonly-worker-context.js";
 import {
   isSqliteInspectionDeadlineOwnedByCaller,
-  resolveSqliteInspectionSignal,
   withSqliteReadOnlyWorkerScope,
 } from "../infra/sqlite-readonly-worker.js";
 import { createDeferredCore } from "../shared/deferred.js";
@@ -13,7 +13,6 @@ import type {
   OpenClawDatabaseSchemaPreflight,
 } from "./openclaw-database-preflight.types.js";
 
-// Slow disks keep their full inspection budget without holding the Gateway listener.
 const AGENT_DATABASE_STARTUP_WAIT_MS = 5_000;
 
 export async function preflightAgentDatabasesBounded<T>(
@@ -29,12 +28,14 @@ export async function preflightAgentDatabasesBounded<T>(
   startup?: {
     signal: AbortSignal;
     canDefer: (target: T) => boolean;
+    cleanClose?: (target: T) => boolean;
     track: (work: Promise<unknown>) => void;
     defer: (
       inspections: { target: T; result: Promise<OpenClawDatabaseSchemaPreflight> }[],
       reason: string,
     ) => AgentDatabaseAdmissionRefusal[];
   },
+  takePrestartedReader?: () => ReturnType<typeof createAgentSchemaInspectionWorker> | undefined,
 ): Promise<AgentDatabasePreflightStats> {
   const inspectedAgentPaths = new Set<string>();
   const inspectedAgentTargets = new Set<string>();
@@ -51,6 +52,12 @@ export async function preflightAgentDatabasesBounded<T>(
     return true;
   };
 
+  const sealed = startup?.cleanClose;
+  const inspectionOrder = targets.map((_, index) => index);
+  if (sealed) {
+    const isSealed = targets.map((target) => sealed(target));
+    inspectionOrder.sort((left, right) => Number(isSealed[right]) - Number(isSealed[left]));
+  }
   const inspections: Array<OpenClawDatabaseSchemaPreflight | undefined> = [];
   const failures = new Map<number, unknown>();
   let nextInspectionIndex = 0;
@@ -95,17 +102,17 @@ export async function preflightAgentDatabasesBounded<T>(
   };
 
   const worker = async () => {
-    await using reader = createAgentSchemaInspectionWorker();
+    await using reader = takePrestartedReader?.() ?? createAgentSchemaInspectionWorker();
     readers.push(reader);
     while (true) {
       if (inspectionSignal?.aborted || failures.size > 0) {
         return;
       }
 
-      const index = nextInspectionIndex;
-      if (index >= targets.length) {
+      if (nextInspectionIndex >= inspectionOrder.length) {
         return;
       }
+      const index = inspectionOrder[nextInspectionIndex]!;
       nextInspectionIndex += 1;
 
       const target = targets[index];
@@ -183,8 +190,6 @@ export async function preflightAgentDatabasesBounded<T>(
     clearTimeout(timer);
   }
 
-  // Workers are fully joined before propagating failure or cancellation so
-  // every started database close and snapshot cleanup has completed.
   for (let index = 0; index < targets.length; index += 1) {
     if (failures.has(index) && (!deferred.has(index) || deferredRefusals.length === 0)) {
       throw failures.get(index);
@@ -192,7 +197,6 @@ export async function preflightAgentDatabasesBounded<T>(
   }
   inspectionSignal?.throwIfAborted();
 
-  // Preserve serial-result ordering even when inspections finish out of order.
   for (const [index, inspection] of inspections.entries()) {
     if (inspection === undefined || deferred.has(index)) {
       continue;

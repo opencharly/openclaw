@@ -8,6 +8,7 @@ import {
 import { prepareSessionEntryMutationDatabases } from "../config/sessions/session-accessor.entry-mutation.js";
 import { patchSessionEntryCore } from "../config/sessions/session-accessor.js";
 import type { SessionEntryCreateWithTranscriptOptions } from "../config/sessions/session-accessor.types.js";
+import { acquireSessionActorStorage } from "../config/sessions/session-actor-storage-acquisition.js";
 import { getSessionActorStorageBinding } from "../config/sessions/session-actor-storage-binding.js";
 import {
   composeSessionSourceAssertion,
@@ -17,7 +18,10 @@ import {
 import type { InternalSessionEntry as SessionEntry } from "../config/sessions/types.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { isIncognitoSessionKey } from "../routing/session-key.js";
-import { runExclusiveSessionLifecycleMutation } from "../sessions/session-lifecycle-admission.js";
+import {
+  captureSessionTarget,
+  runSessionMutation,
+} from "../sessions/session-controller.lifecycle.js";
 import { createDeferredCore } from "../shared/deferred.js";
 import { ADMIN_SCOPE } from "./operator-scopes.js";
 import {
@@ -32,10 +36,16 @@ import {
   captureSessionMutationRouting,
   prepareSessionMutationFacts,
 } from "./session-sharing-preparation.js";
+import type { SessionFactsRequest } from "./session-sharing-target.types.js";
 import type { GatewaySessionStoreTarget } from "./session-utils-store.types.js";
 import { prepareSessionWorktree } from "./session-worktree-preparation.js";
 
-/** Retain the canonical targets across asynchronous authority preparation and mutation. */
+type PreparedLifecycleTarget = {
+  matchesCurrent(currentConfig: OpenClawConfig): boolean;
+  bindCreation: Awaited<ReturnType<typeof prepareSessionMutationFacts>>["bindCreation"];
+  release(): void | Promise<void>;
+};
+
 export function prepareGatewaySessionLifecycleTargets(params: {
   cfg: OpenClawConfig;
   getCurrentConfig?: () => OpenClawConfig;
@@ -48,7 +58,7 @@ export function prepareGatewaySessionLifecycleTargets(params: {
   targets: readonly {
     target: Pick<GatewaySessionStoreTarget, "agentId" | "canonicalKey" | "storePath">;
     entry?: Pick<SessionEntry, "sessionId" | "lifecycleRevision">;
-    storageReady?: Promise<{ assertCurrent(): void }>;
+    storageReady?: SessionFactsRequest["storageReady"];
   }[];
 }) {
   const cfg = params.cfg;
@@ -82,76 +92,106 @@ export function prepareGatewaySessionLifecycleTargets(params: {
       : undefined;
   const databasePreparation = databaseCustody?.preparations[0]!.then((prepared) => {
     preparedDatabase = prepared;
+    return prepared;
   });
-  const preparations = params.targets.map(async ({ target, entry, storageReady }, index) => {
-    const memory = isIncognitoSessionKey(target.canonicalKey)
-      ? getSessionActorStorageBinding({})
-      : undefined;
-    if (memory) {
-      return {
-        matchesCurrent() {
-          memory.actor.assertCurrent();
-          memory.authority.assertCurrent();
-          return true;
-        },
-        bindCreation() {},
-        release() {},
-      };
-    }
-    let preparedStorage: { assertCurrent(): void } | undefined;
-    const targetStorageReady = storageReady?.then((prepared) => {
-      preparedStorage = prepared;
-    });
-    const selected = { ...target };
-    const originalIdentity = {
-      sessionId: entry?.sessionId,
-      lifecycleRevision: entry?.lifecycleRevision,
-    };
-    const selectOnEntry = index === 0 ? creationSelection : undefined;
-    if (selectOnEntry) {
-      await selectOnEntry.promise;
-      preparedDatabase?.assertCurrent();
-    }
-    const facts = await prepareSessionMutationFacts({
-      cfg,
-      sessionKey: selected.canonicalKey,
-      agentId: selected.agentId,
-      allowMissing: true,
-      storageReady: targetStorageReady ?? databasePreparation,
-    });
-    let sessionId = originalIdentity.sessionId;
-    let lifecycleRevision = originalIdentity.lifecycleRevision;
-    if (selectOnEntry) {
-      try {
-        preparedDatabase?.assertCurrent();
-        const selectedEntry = facts.readCurrent(cfg).target?.entry;
-        sessionId = selectedEntry?.sessionId;
-        lifecycleRevision = selectedEntry?.lifecycleRevision;
-      } catch (error) {
-        facts.release();
-        throw error;
-      }
-    }
-    return {
-      matchesCurrent(currentConfig: OpenClawConfig) {
-        preparedStorage?.assertCurrent();
-        const current = facts.readCurrent(currentConfig).target;
-        return (
-          facts.storageTarget.agentId === selected.agentId &&
-          facts.storageTarget.storePath === selected.storePath &&
-          facts.storageTarget.canonicalKey === selected.canonicalKey &&
-          current?.entry.sessionId === sessionId &&
-          current?.entry.lifecycleRevision === lifecycleRevision &&
-          (!current ||
-            (current.agentId === selected.agentId &&
-              current.storePath === selected.storePath &&
-              current.canonicalKey === selected.canonicalKey))
+  const databaseSource = databaseCustody?.sources[0];
+  const databaseReadiness =
+    databaseSource && databasePreparation
+      ? { ...databaseSource, ready: databasePreparation }
+      : databasePreparation;
+  const preparations = params.targets.map(
+    async ({ target, entry, storageReady }, index): Promise<PreparedLifecycleTarget> => {
+      const memory = isIncognitoSessionKey(target.canonicalKey)
+        ? getSessionActorStorageBinding({})
+        : undefined;
+      if (memory) {
+        const assertCurrent = () => memory.authority.assertCurrent();
+        const selected = expectDefined(
+          await acquireSessionActorStorage(
+            { ...target, sessionKey: target.canonicalKey },
+            {
+              authority: memory.authority,
+              lifetime: { assertCurrent, assertReadable: assertCurrent },
+            },
+          ),
+          "memory lifecycle target",
         );
-      },
-      bindCreation: facts.bindCreation,
-      release: facts.release,
-    };
-  });
+        return {
+          matchesCurrent() {
+            selected.actor.assertCurrent();
+            return true;
+          },
+          bindCreation() {},
+          release: () => selected.actor.release(),
+        };
+      }
+      let preparedStorage: { assertCurrent(): void } | undefined;
+      const observeStorage = <Prepared extends void | { assertCurrent(): void }>(
+        prepared: Prepared,
+      ) => {
+        preparedStorage = prepared || undefined;
+        return prepared;
+      };
+      const targetStorageReady =
+        storageReady && "ready" in storageReady
+          ? { ...storageReady, ready: storageReady.ready.then(observeStorage) }
+          : storageReady?.then(observeStorage);
+      const readiness =
+        targetStorageReady && "ready" in targetStorageReady
+          ? targetStorageReady.ready
+          : targetStorageReady;
+      void readiness?.catch(() => {});
+      const selected = { ...target };
+      const originalIdentity = {
+        sessionId: entry?.sessionId,
+        lifecycleRevision: entry?.lifecycleRevision,
+      };
+      const selectOnEntry = index === 0 ? creationSelection : undefined;
+      if (selectOnEntry) {
+        await selectOnEntry.promise;
+        preparedDatabase?.assertCurrent();
+      }
+      const facts = await prepareSessionMutationFacts({
+        cfg,
+        sessionKey: selected.canonicalKey,
+        agentId: selected.agentId,
+        allowMissing: true,
+        storageReady: targetStorageReady ?? databaseReadiness,
+      });
+      let sessionId = originalIdentity.sessionId;
+      let lifecycleRevision = originalIdentity.lifecycleRevision;
+      if (selectOnEntry) {
+        try {
+          preparedDatabase?.assertCurrent();
+          const selectedEntry = facts.readCurrent(cfg).target?.entry;
+          sessionId = selectedEntry?.sessionId;
+          lifecycleRevision = selectedEntry?.lifecycleRevision;
+        } catch (error) {
+          facts.release();
+          throw error;
+        }
+      }
+      return {
+        matchesCurrent(currentConfig: OpenClawConfig) {
+          preparedStorage?.assertCurrent();
+          const current = facts.readCurrent(currentConfig).target;
+          return (
+            facts.storageTarget.agentId === selected.agentId &&
+            facts.storageTarget.storePath === selected.storePath &&
+            facts.storageTarget.canonicalKey === selected.canonicalKey &&
+            current?.entry.sessionId === sessionId &&
+            current?.entry.lifecycleRevision === lifecycleRevision &&
+            (!current ||
+              (current.agentId === selected.agentId &&
+                current.storePath === selected.storePath &&
+                current.canonicalKey === selected.canonicalKey))
+          );
+        },
+        bindCreation: facts.bindCreation,
+        release: facts.release,
+      };
+    },
+  );
   for (const preparation of preparations) {
     void preparation.catch(() => {});
   }
@@ -208,7 +248,7 @@ export function prepareGatewaySessionLifecycleTargets(params: {
       creationSelection?.reject(new Error("Session creation ended before target selection"));
       for (const result of await Promise.allSettled(preparations)) {
         if (result.status === "fulfilled") {
-          result.value.release();
+          await result.value.release();
         }
       }
       await databasePreparation?.catch(() => {});
@@ -302,7 +342,6 @@ export function resolveSessionCreateChildIntentError(
   return undefined;
 }
 
-/** Bind prepared workspace facts and consume setup intent only after successful preparation. */
 export function projectPreparedSessionWorkspace(
   existingEntry: SessionEntry | undefined,
   params: {
@@ -313,8 +352,8 @@ export function projectPreparedSessionWorkspace(
     preparedLifecycle?: PreparedGatewaySessionLifecycle;
   },
 ): Partial<SessionEntry> {
-  const { projectId, pendingProjectGitUrl, pendingWorktree, spawnedCwd, preparedLifecycle } =
-    params;
+  const { pendingProjectGitUrl, pendingWorktree, spawnedCwd, preparedLifecycle } = params;
+  const projectId = params.projectId ?? preparedLifecycle?.projectId;
   const createdNewEntry = existingEntry === undefined;
   const recovered =
     preparedLifecycle?.worktree &&
@@ -323,7 +362,6 @@ export function projectPreparedSessionWorkspace(
     ...(createdNewEntry && projectId ? { projectId } : {}),
     ...(createdNewEntry && pendingProjectGitUrl ? { pendingProjectGitUrl } : {}),
     ...(createdNewEntry && pendingWorktree ? { pendingWorktree } : {}),
-    // Creation owns cwd adoption; public patching does not grant this authority.
     ...(spawnedCwd ? { spawnedCwd } : {}),
     ...(preparedLifecycle?.worktree ? { worktree: preparedLifecycle.worktree } : {}),
     ...(preparedLifecycle?.repositoryWorkspaceId
@@ -335,7 +373,6 @@ export function projectPreparedSessionWorkspace(
   };
 }
 
-/** Join recorded commit actions even when the enclosing source scope fails during cleanup. */
 export async function settleGatewaySessionLifecycleCommit<T>(
   commit: Promise<T>,
   afterCommit: readonly (() => void | Promise<void>)[],
@@ -377,19 +414,24 @@ export async function rollbackGatewaySessionPreparation(params: {
   }
 }
 
-/** Publish accepted workspace ownership before releasing preparation; roll back only unbound work. */
 export async function commitPreparedSessionWorkspace(params: {
   prepared: PreparedGatewaySessionLifecycle;
+  signal?: AbortSignal;
   target: { agentId: string; sessionKey: string; storePath: string };
   assertCurrent: SessionSourceAssertion;
   assertEntry: (entry: SessionEntry) => void;
   projectId?: string;
+  priorWorkspace?: SessionEntry["priorWorkspace"];
   clearPendingIntent?: boolean;
   onCommitted?: () => void;
   missingSessionMessage: string;
 }): Promise<SessionEntry> {
   const { prepared } = params;
-  const bind = async (assertSourceCurrent: SessionSourceAssertion) => {
+  const bind = async (assertSourceCurrent: SessionSourceAssertion, sourceSignal?: AbortSignal) => {
+    const signal =
+      params.signal && sourceSignal
+        ? AbortSignal.any([params.signal, sourceSignal])
+        : (params.signal ?? sourceSignal);
     const assertCurrent = composeSessionSourceAssertion([
       params.assertCurrent,
       assertSourceCurrent,
@@ -403,7 +445,9 @@ export async function commitPreparedSessionWorkspace(params: {
           ...(params.projectId ? { projectId: params.projectId } : {}),
           sessionRoot: prepared.sessionRoot,
           spawnedCwd: prepared.spawnedCwd,
+          spawnedWorkspaceDir: undefined,
           ...(prepared.worktree ? { worktree: prepared.worktree } : {}),
+          ...(params.priorWorkspace ? { priorWorkspace: params.priorWorkspace } : {}),
           ...(params.clearPendingIntent
             ? { pendingProjectGitUrl: undefined, pendingWorktree: undefined }
             : {}),
@@ -411,6 +455,7 @@ export async function commitPreparedSessionWorkspace(params: {
       },
       {
         ...sessionEntryCommitGuardOptions(assertCurrent),
+        signal,
         requireWriteSuccess: true,
         skipMaintenance: true,
         onCommitted: params.onCommitted,
@@ -424,12 +469,28 @@ export async function commitPreparedSessionWorkspace(params: {
     }
     return entry;
   } catch (error) {
+    if (prepared.worktree) {
+      const { withSessionEntryReadOnlyInWorker } =
+        await import("../config/sessions/session-entry-read-runtime.js");
+      const bound = await withSessionEntryReadOnlyInWorker(
+        params.target,
+        () => {},
+        async (read) => {
+          if (!read.ok) {
+            throw read.error;
+          }
+          return read.value?.worktree?.id === prepared.worktree?.id;
+        },
+      );
+      if (bound) {
+        throw error;
+      }
+    }
     await prepared.rollback?.();
     throw error;
   }
 }
 
-/** Adopt only a session-owned workspace; never replace an accepted external source. */
 export async function ensureSessionWorkspaceForPlacement(params: {
   cfg: OpenClawConfig;
   target: { agentId: string; canonicalKey: string; storePath: string; storeKeys: string[] };
@@ -438,16 +499,24 @@ export async function ensureSessionWorkspaceForPlacement(params: {
   signal?: AbortSignal;
   onCommitted?: () => void;
   canPrepare: () => boolean;
-}): Promise<void> {
+}): Promise<SessionEntry> {
   const { target, entry } = params;
-  await runExclusiveSessionLifecycleMutation("placement-dispatch", {
-    scope: target.storePath,
-    identities: [target.canonicalKey, entry.sessionId, ...target.storeKeys],
+  return await runSessionMutation({
+    diagnosticLabel: "placement-dispatch",
+    target: captureSessionTarget({
+      storeScope: target.storePath,
+      sessionKey: target.canonicalKey,
+      aliases: target.storeKeys,
+      agentId: target.agentId,
+      incarnation: entry.sessionId,
+    }),
+    policy: "allow-live",
     signal: params.signal,
+    assertCurrent: params.assertCurrent,
     run: async () => {
       params.assertCurrent();
       if (!params.canPrepare()) {
-        return;
+        return entry;
       }
       if (entry.worktree || entry.repositoryWorkspaceId) {
         const resolved = await resolveWorkerPlacementSessionTarget({
@@ -464,7 +533,7 @@ export async function ensureSessionWorkspaceForPlacement(params: {
         });
         resolved[Symbol.dispose]();
         params.assertCurrent();
-        return;
+        return entry;
       }
       if (entry.pendingWorktree || entry.pendingProjectGitUrl) {
         throw new Error("The session workspace must finish preparation before worker setup.");
@@ -485,8 +554,9 @@ export async function ensureSessionWorkspaceForPlacement(params: {
       if (!prepared.ok) {
         throw new Error(prepared.error.message);
       }
-      const bound = await commitPreparedSessionWorkspace({
+      return await commitPreparedSessionWorkspace({
         prepared: prepared.value,
+        signal: params.signal,
         onCommitted: params.onCommitted,
         target: { ...target, sessionKey: target.canonicalKey },
         assertCurrent: params.assertCurrent,
@@ -505,7 +575,6 @@ export async function ensureSessionWorkspaceForPlacement(params: {
         },
         missingSessionMessage: "Session disappeared during worker setup.",
       });
-      Object.assign(entry, bound);
     },
   });
 }

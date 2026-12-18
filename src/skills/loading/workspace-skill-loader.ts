@@ -1,12 +1,10 @@
-import path from "node:path";
-import { canonicalizePath } from "../../agents/utils/paths.js";
 import { getAgentWorkspaceAccess } from "../../agents/workspace-access.js";
+import { resolveStateDir } from "../../config/paths.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { pruneMapToMaxSize } from "../../infra/map-size.js";
-import { shouldRejectHardlinkedPluginFiles } from "../../plugins/hardlink-policy.js";
 import type { PluginMetadataSnapshot } from "../../plugins/plugin-metadata-snapshot.types.js";
 import { normalizeAgentId } from "../../routing/session-key.js";
-import { readWorkspaceSkillStatusFacts } from "../discovery/status-files.js";
+import { isArtifactPreservingStateRead } from "../../state/artifact-preserving-state-reads.js";
 import {
   captureSkillLibraryPreparation,
   loadSkillLibrarySelection,
@@ -18,11 +16,8 @@ import { mergeRemoteNodeSkillEntries } from "../runtime/remote-skills.js";
 import { fingerprintSkillSnapshotConfig } from "../runtime/snapshot-config-fingerprint.js";
 import { recordSkillFileHost } from "../skill-file-host.js";
 import type { SkillEligibilityContext, SkillEntry, SkillSnapshot } from "../types.js";
-import { resolveBundledSkillsDir } from "./bundled-dir.js";
-import { hasBinary, prepareSkillBinaryProbe, resolveSkillRequiredBins } from "./config.js";
-import { loadSingleSkillDirectory } from "./local-loader.js";
+import { prepareSkillBinaryProbe, resolveSkillRequiredBins } from "./config.js";
 import type { Skill } from "./skill-contract.js";
-import { createSkillEntry } from "./skill-entry-metadata.js";
 import { resolvePluginSkillsDir, resolveSkillsUserHomeDir } from "./skill-paths.js";
 import {
   appendLowerPrecedenceSkillRecords,
@@ -31,12 +26,7 @@ import {
   type SkillCollision,
 } from "./skill-precedence.js";
 import { resolveSkillDiscoveryLimits } from "./skill-root-discovery.js";
-import {
-  loadWorkspaceSkillSourceEntries,
-  loadExecutionSkillEntries,
-  warnInvalidSkill,
-} from "./skill-root-loader.js";
-import { tryRealpath } from "./symlink-targets.js";
+import { loadWorkspaceSkillSourceEntries, loadExecutionSkillEntries } from "./skill-root-loader.js";
 import {
   filterSkillEntries,
   resolveEffectiveWorkspaceSkillFilter,
@@ -46,7 +36,6 @@ import {
   resolveCustodianSkillAgentId,
   resolveWorkspaceSkillSourcePlan,
   splitSkillSourcePlan,
-  type WorkspaceSkillSourceRequest,
   type WorkspaceSkillSources,
 } from "./workspace-skill-sources.js";
 
@@ -75,11 +64,6 @@ type WorkspaceSkillLoadOptions = {
   skillFilter?: string[];
   skillOverrides?: Record<string, boolean>;
   agentId?: string;
-  /**
-   * "ignore" keeps agentId scoping source discovery (custodian skills) without
-   * activating the agent allowlist filter — status/inventory views need the
-   * full entry list so excluded skills stay present-but-marked.
-   */
   agentSkillFilter?: "apply" | "ignore";
   eligibility?: SkillEligibilityContext;
   workspaceOnly?: boolean;
@@ -87,61 +71,8 @@ type WorkspaceSkillLoadOptions = {
 };
 
 type LocalWorkspaceSkillLoadOptions = WorkspaceSkillLoadOptions & {
-  /** Local menu discovery must not depend on a remote workspace being available. */
   gatewayOnly?: boolean;
 };
-
-/** Run on the workspace host using an admitted source plan and native discovery limits. */
-export function readWorkspaceSkillSources(
-  request: WorkspaceSkillSourceRequest,
-): WorkspaceSkillSources {
-  const config: OpenClawConfig = {
-    skills: {
-      limits: request.limits,
-      load: { allowSymlinkTargets: request.sourcePlan.allowSymlinkTargets },
-    },
-  };
-  const entries =
-    request.bundledSkillName !== undefined
-      ? readBundledSkillEntries(request.bundledSkillName, {
-          config,
-          bundledSkillsDir: request.sourcePlan.bundledSkillsDir,
-        })
-      : loadWorkspaceSkillSourceEntries(request.sourcePlan, config);
-  const executionEntries = request.executionWorkspaceDir
-    ? loadExecutionSkillEntries(request.executionWorkspaceDir, config)
-    : [];
-  const bins = [
-    ...new Set([
-      "brew",
-      "npm",
-      "pnpm",
-      "yarn",
-      "bun",
-      "uv",
-      "go",
-      ...request.additionalBins,
-      ...entries.concat(executionEntries).flatMap(resolveSkillRequiredBins),
-    ]),
-  ]
-    .filter(hasBinary)
-    .toSorted();
-  return {
-    entries,
-    executionEntries,
-    runtime: { platform: process.platform, bins },
-    ...(request.status
-      ? {
-          status: readWorkspaceSkillStatusFacts({
-            entries: mergeSkillRecords(entries, request.sourcePlan.workspaceDir),
-            workspaceDir: request.sourcePlan.workspaceDir,
-            managedSkillsDir: request.sourcePlan.managedSkillsDir,
-            skillCardKey: request.status.skillCardKey,
-          }),
-        }
-      : {}),
-  };
-}
 
 function loadLocalSkillTiers(
   workspaceDir: string,
@@ -160,7 +91,6 @@ function loadLocalSkillTiers(
     metadataId = ++nextPluginMetadataId;
     pluginMetadataIds.set(metadata, metadataId);
   }
-  // Source revisions invalidate discovery even when resolved content stays unchanged.
   const agentSourceKey = JSON.stringify([
     workspaceDir,
     workspaceOnly,
@@ -171,12 +101,13 @@ function loadLocalSkillTiers(
     opts?.bundledSkillsDir,
     opts?.pluginSkillsDir ?? resolvePluginSkillsDir(),
     resolveSkillsUserHomeDir(),
-    process.env.OPENCLAW_STATE_DIR,
+    resolveStateDir(),
   ]);
   const agentCacheKey = JSON.stringify([
     agentSourceKey,
     opts?.config ? fingerprintSkillSnapshotConfig(opts.config) : undefined,
     metadataId,
+    isArtifactPreservingStateRead(),
     getSkillsSourceVersion(workspaceDir),
   ]);
   const sourceKey = JSON.stringify([
@@ -188,7 +119,6 @@ function loadLocalSkillTiers(
     agentCacheKey,
     executionWorkspaceDir,
     opts?.executionWorkspaceFileHost,
-    getSkillsSourceVersion(workspaceDir, opts),
   ]);
   const cachedEntries = skillEntryCache.get(cacheKey);
   if (cachedEntries) {
@@ -240,26 +170,23 @@ function mergeSkillTiers(
     collisions,
   );
   if (tiers.execution.length > 0) {
-    // Include node skills in the agent tier before admitting execution-local names.
-    // Agent entries also stay first when the prompt budget truncates the catalog.
     appendLowerPrecedenceSkillRecords(
       entries,
       mergeSkillRecords(select(tiers.execution), tiers.sourceKey, collisions),
       (winner, loser) => {
-        if (canonicalizePath(winner.skill.filePath) !== canonicalizePath(loser.skill.filePath)) {
+        if (winner.skill.filePath !== loser.skill.filePath) {
           collisions.push({ winner: winner.skill, loser: loser.skill });
         }
       },
     );
   }
-  if (!opts?.matchesSnapshotSkill) {
+  if (!opts?.matchesSnapshotSkill && !isArtifactPreservingStateRead()) {
     reportSkillPrecedenceCollisions(collisions, tiers.sourceKey);
   }
   entries.push(...select(libraryEntries));
   return entries;
 }
 
-/** Keep Library pins and physical read authority fixed across workspace discovery retries. */
 function captureWorkspaceSkillPreparation(
   workspaceDir: string,
   opts: (WorkspaceSkillLoadOptions & { entries?: SkillEntry[] }) | undefined,
@@ -329,7 +256,11 @@ async function prepareCapturedWorkspaceSkillEntries(
         ? sources.entries
         : mergeSkillTiers(
             {
-              sourceKey: JSON.stringify(sourcePlan),
+              sourceKey: JSON.stringify([
+                sourcePlan,
+                opts?.executionWorkspaceDir,
+                opts?.gatewayOnly,
+              ]),
               agent: sources.entries,
               execution: sources.executionEntries,
             },
@@ -393,13 +324,11 @@ async function prepareCapturedWorkspaceSkillEntries(
     status: opts?.status,
   });
   assertCurrent();
-  // A host-supplied source label or path must never authorize Gateway-local reads.
   const onWorkspace = (entry: WorkspaceSkillSources["entries"][number]) => ({
     ...entry,
     skill: recordSkillFileHost({ ...entry.skill }, "workspace"),
   });
   const hostEntries = sources.entries.map(onWorkspace);
-  // The order is discovery provenance, not permission to read Gateway files.
   const agentEntries = [...gatewayEntries, ...hostEntries].toSorted((left, right) => {
     const order = (entry: WorkspaceSkillSources["entries"][number]) =>
       entry.sourceOrder ??
@@ -436,7 +365,6 @@ async function prepareCapturedWorkspaceSkillEntries(
   };
 }
 
-/** Acquire host source tiers before the native node/execution/Library merge. */
 export async function prepareWorkspaceSkillEntries(
   workspaceDir: string,
   opts?: LocalWorkspaceSkillLoadOptions & {
@@ -481,47 +409,31 @@ async function prepareWorkspaceSkillSelection(
   assertCurrent?: () => void,
 ): Promise<{ entries: SkillEntry[]; skillFilter: string[] | undefined }> {
   const preparation = captureWorkspaceSkillPreparation(workspaceDir, opts, assertCurrent);
-  for (;;) {
-    preparation.assertCurrent();
-    const sourceVersion = getSkillsSourceVersion(workspaceDir, opts);
-    let skillFilter = mode === "prompt" ? resolveEffectiveWorkspaceSkillFilter(opts) : undefined;
-    const sources = await prepareCapturedWorkspaceSkillEntries(workspaceDir, opts, preparation);
-    preparation.assertCurrent();
-    const entries = sources.entries;
-    if (mode === "runtime") {
-      const selection = resolveWorkspaceSkillLoad(workspaceDir, opts, entries);
-      skillFilter = selection.effectiveSkillFilter;
-      if (!selection.shouldFilter) {
-        return { entries, skillFilter };
-      }
+  let skillFilter = mode === "prompt" ? resolveEffectiveWorkspaceSkillFilter(opts) : undefined;
+  const sources = await prepareCapturedWorkspaceSkillEntries(workspaceDir, opts, preparation);
+  preparation.assertCurrent();
+  const entries = sources.entries;
+  if (mode === "runtime") {
+    const selection = resolveWorkspaceSkillLoad(workspaceDir, opts, entries);
+    skillFilter = selection.effectiveSkillFilter;
+    if (!selection.shouldFilter) {
+      return { entries, skillFilter };
     }
-    const probe = await prepareSkillBinaryProbe(
-      entries,
-      { ...opts, skillFilter },
-      preparation.assertCurrent,
-      // Local binaries can change between discovery scans; remote hosts supply their own facts.
-      getAgentWorkspaceAccess(workspaceDir, "loadSkills")?.loadSkills ? sources.runtime : undefined,
-    );
-    preparation.assertCurrent();
-    if (
-      probe.needsRetry() ||
-      ((mode === "runtime" || !opts?.entries) &&
-        getSkillsSourceVersion(workspaceDir, opts) !== sourceVersion)
-    ) {
-      continue;
-    }
-    const eligible = filterSkillEntries(entries, {
-      ...opts,
-      skillFilter,
-      hasBin: probe.hasBin,
-      platform: sources.runtime?.platform,
-    });
-    preparation.assertCurrent();
-    if (probe.needsRetry()) {
-      continue;
-    }
-    return { entries: eligible, skillFilter };
   }
+  const probe = await prepareSkillBinaryProbe(
+    entries,
+    { ...opts, skillFilter },
+    preparation.assertCurrent,
+    getAgentWorkspaceAccess(workspaceDir, "loadSkills")?.loadSkills ? sources.runtime : undefined,
+  );
+  const eligible = filterSkillEntries(entries, {
+    ...opts,
+    skillFilter,
+    hasBin: probe.hasBin,
+    platform: sources.runtime?.platform,
+  });
+  preparation.assertCurrent();
+  return { entries: eligible, skillFilter };
 }
 
 function resolveWorkspaceSkillLoad(
@@ -548,7 +460,6 @@ function resolveWorkspaceSkillLoad(
   };
 }
 
-/** Runtime preparation shares discovery and filtering with synchronous SDK inventory reads. */
 export async function prepareWorkspaceSkills(
   workspaceDir: string,
   opts?: LocalWorkspaceSkillLoadOptions,
@@ -576,42 +487,10 @@ export function loadVisibleSkills(
   workspaceDir: string,
   opts?: Omit<
     LocalWorkspaceSkillLoadOptions,
-    "bundledSkillName" | "executionWorkspaceDir" | "pluginSkillsDir" | "workspaceOnly"
+    "bundledSkillName" | "pluginSkillsDir" | "workspaceOnly"
   >,
 ): SkillEntry[] {
   const entries = mergeSkillTiers(loadLocalSkillTiers(workspaceDir, opts), opts);
   const effectiveSkillFilter = resolveEffectiveWorkspaceSkillFilter(opts);
   return filterSkillEntries(entries, { ...opts, skillFilter: effectiveSkillFilter });
-}
-
-/** Read a single bundle with the same boundary and file limits as local discovery. */
-function readBundledSkillEntries(
-  skillName: string,
-  opts?: { config?: OpenClawConfig; bundledSkillsDir?: string },
-): SkillEntry[] {
-  const normalizedName = skillName.trim().toLowerCase();
-  if (!/^[a-z0-9][a-z0-9-]*$/u.test(normalizedName)) {
-    return [];
-  }
-  const bundledSkillsDir = opts?.bundledSkillsDir ?? resolveBundledSkillsDir();
-  const rootRealPath = bundledSkillsDir ? tryRealpath(bundledSkillsDir) : undefined;
-  if (!rootRealPath) {
-    return [];
-  }
-  const limits = resolveSkillDiscoveryLimits(opts?.config);
-  const loaded = loadSingleSkillDirectory({
-    skillDir: path.join(rootRealPath, normalizedName),
-    source: "openclaw-bundled",
-    rootRealPath,
-    maxBytes: limits.maxSkillFileBytes,
-    rejectHardlinks: shouldRejectHardlinkedPluginFiles({
-      origin: "bundled",
-      rootDir: rootRealPath,
-    }),
-    onDiagnostic: (diagnostic) => warnInvalidSkill("openclaw-bundled", diagnostic),
-  });
-  if (!loaded || loaded.skill.name.trim().toLowerCase() !== normalizedName) {
-    return [];
-  }
-  return [createSkillEntry(loaded)];
 }

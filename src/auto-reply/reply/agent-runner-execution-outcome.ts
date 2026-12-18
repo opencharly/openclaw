@@ -1,13 +1,19 @@
 import { hasCompletedSourceReplyDeliveryEvidence } from "../../agents/embedded-agent-runner/delivery-evidence.js";
+import { getAgentRunContext } from "../../infra/agent-run-registry.js";
 import { formatErrorMessage } from "../../infra/errors.js";
 import { withExecRequestTurn } from "../../infra/exec-request-context.js";
 import { recordMessageToolRunOutcome } from "../../infra/message-tool-run-outcome-store.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
+import { chatRef } from "../../sessions/chat-ref.js";
+import { getSessionControllerSourceIdentity } from "../../sessions/session-controller.identity.js";
 import type { VisibleWorkSession } from "../get-reply-options.types.js";
+import { prepareReplyTurnRunSource } from "./agent-runner-admission.js";
 import { resolveAgentTurnExecutionStatus } from "./agent-runner-execution-status.js";
 import type { AgentTurnExecutionResult, AgentTurnParams } from "./agent-runner-execution.types.js";
+import { handoffCompletedSourceReply } from "./queue/drain.js";
+import { resolveReplyOperationRunState } from "./reply-operation-run-state.js";
 import type { SessionEventExecution } from "./session-event-contract.js";
-import { getReplySystemEventContext } from "./system-event-session-key.js";
+import { prepareSourceReplyContinuation } from "./source-reply-continuation.js";
 import { withVisibleWorkSessionReporter } from "./visible-work-sessions.js";
 
 const messageToolOutcomeLog = createSubsystemLogger("auto-reply/message-tool-outcome");
@@ -33,8 +39,19 @@ async function recordAgentTurnExecutionOutcome(
     }
   }
   const executionStatus = resolveAgentTurnExecutionStatus(result?.outcome);
-  if (executionStatus !== "cancelled") {
-    params.opts?.onAgentRunTerminalOutcome?.(executionStatus === "ok" ? "completed" : "failed");
+  if (
+    !(
+      result?.outcome.kind === "rejected" &&
+      resolveReplyOperationRunState(params.opts)?.replyCompletion?.outcome === "pending"
+    )
+  ) {
+    params.opts?.onAgentRunTerminalOutcome?.(
+      executionStatus === "ok"
+        ? "completed"
+        : executionStatus === "cancelled"
+          ? "aborted"
+          : "failed",
+    );
   }
   const sourceReplyDeliveryMode =
     params.followupRun.run.sourceReplyDeliveryMode ?? params.opts?.sourceReplyDeliveryMode;
@@ -56,6 +73,9 @@ async function recordAgentTurnExecutionOutcome(
     executionStatus === "ok" ? "completed" : executionStatus === "failed" ? "errored" : "aborted";
   const toolDelivered =
     outcome?.kind === "settled" && hasCompletedSourceReplyDeliveryEvidence(outcome.result);
+  if (toolDelivered && executionStatus === "ok" && params.replyOperation) {
+    handoffCompletedSourceReply(params.replyOperation, params.followupRun);
+  }
   const values = {
     runId: result?.runId ?? params.opts?.runId ?? "unknown",
     sessionKey,
@@ -68,8 +88,9 @@ async function recordAgentTurnExecutionOutcome(
     storePath: params.storePath,
   };
   try {
-    await recordMessageToolRunOutcome(values);
-    messageToolOutcomeLog.info("recorded message-tool-only run outcome", values);
+    if (await recordMessageToolRunOutcome(values)) {
+      messageToolOutcomeLog.info("recorded message-tool-only run outcome", values);
+    }
   } catch (error) {
     messageToolOutcomeLog.warn("failed to record message-tool-only run outcome", {
       ...values,
@@ -82,7 +103,10 @@ async function recordSessionEventTerminalOutcome(
   event: SessionEventExecution | undefined,
   runId: string,
   result: AgentTurnExecutionResult | undefined,
+  replyOperation: AgentTurnParams["replyOperation"],
 ): Promise<void> {
+  const replyResult = replyOperation?.result;
+  const failureCause = replyResult?.kind === "failed" ? replyResult.cause : undefined;
   await event?.onTerminal(
     runId,
     result?.outcome.kind === "aborted"
@@ -90,24 +114,64 @@ async function recordSessionEventTerminalOutcome(
       : result?.outcome.kind === "settled" && result.outcome.status === "ok"
         ? "completed"
         : "failed",
+    result?.outcome.kind === "settled"
+      ? { ...result.outcome.result, resolved: result.outcome.resolved, failureCause }
+      : result?.outcome.kind === "rejected"
+        ? { payloads: [result.outcome.payload], resolved: result.outcome.resolved, failureCause }
+        : failureCause !== undefined
+          ? { failureCause }
+          : undefined,
   );
 }
 
-/** Source custody settles native work before publishing the turn's terminal observations. */
+function shouldCaptureCompletedLateExecResult(outcome: AgentTurnExecutionResult["outcome"]) {
+  return (
+    outcome.kind === "settled" &&
+    outcome.status === "ok" &&
+    !outcome.result.meta?.yielded &&
+    !outcome.result.meta?.continuationPending &&
+    !outcome.result.unfinishedPlanSaved &&
+    outcome.result.meta?.terminalReply?.disposition === "visible"
+  );
+}
+
 export async function runAgentTurnWithOutcome(
   params: AgentTurnParams,
   runId: string,
   run: () => Promise<AgentTurnExecutionResult>,
 ): Promise<AgentTurnExecutionResult> {
   const eventExecution = params.followupRun.run.internalEventExecution;
+  const source = prepareReplyTurnRunSource(params, runId);
+  let sourceContinuation: ReturnType<typeof prepareSourceReplyContinuation>;
+  let completeLateExec: (() => Promise<void>) | undefined;
   let terminalRecorded = false;
   try {
     if (eventExecution) {
       eventExecution.assertCurrent?.();
       await eventExecution.beforeStart?.();
+      if (eventExecution.execSourceRunId && params.sessionKey?.includes(":subagent:")) {
+        const { bindLateExecCompletion } =
+          await import("../../agents/subagents/registry/subagent-late-exec-completion.js");
+        const agentId = params.followupRun.run.agentId;
+        const storePath = params.storePath;
+        if (agentId && storePath) {
+          completeLateExec = await bindLateExecCompletion({
+            sourceRunId: eventExecution.execSourceRunId,
+            continuationRunId: runId,
+            child: chatRef({ agentId, storePath, sessionKey: params.sessionKey }),
+            assertCurrent: () => {
+              params.replyOperation?.abortSignal.throwIfAborted();
+              eventExecution.assertCurrent?.();
+            },
+          });
+        }
+      }
       params.replyOperation?.abortSignal.throwIfAborted();
       eventExecution.assertCurrent?.();
     }
+    source.claim();
+    sourceContinuation = prepareSourceReplyContinuation(params, runId);
+    const adapter = params.followupRun.controllerInput?.sourceAdapter;
     const result = await withExecRequestTurn(
       {
         identity: {
@@ -115,10 +179,25 @@ export async function runAgentTurnWithOutcome(
           sessionKey: params.sessionKey ?? params.followupRun.run.sessionKey,
           sessionId: params.followupRun.run.sessionId,
           agentId: params.followupRun.run.agentId,
+          storePath: params.followupRun.controllerInput
+            ? getSessionControllerSourceIdentity(params.followupRun.controllerInput).storePath
+            : params.storePath,
+          ...(adapter?.requester?.connectionId !== undefined
+            ? { ownerConnId: adapter.requester.connectionId }
+            : {}),
+          ...(adapter?.requester?.deviceId !== undefined
+            ? { ownerDeviceId: adapter.requester.deviceId }
+            : {}),
+          ...(adapter?.initiatingPersonalOperator
+            ? { initiatingPersonalOperator: adapter.initiatingPersonalOperator }
+            : {}),
+          ...(adapter?.controlUiVisible !== undefined
+            ? { controlUiVisible: adapter.controlUiVisible }
+            : {}),
+          ...(adapter?.turnKind ? { turnKind: adapter.turnKind } : {}),
         },
-        owners:
-          eventExecution?.execRequestOwners ??
-          getReplySystemEventContext(params.opts)?.execRequestOwners,
+        owners: eventExecution?.execRequestOwners,
+        continues: Boolean(eventExecution?.execRequestOwners?.length),
         abortSignal: params.replyOperation?.abortSignal ?? params.opts?.abortSignal,
       },
       () =>
@@ -130,15 +209,46 @@ export async function runAgentTurnWithOutcome(
           run,
         ),
     );
+    if (completeLateExec && shouldCaptureCompletedLateExecResult(result.outcome)) {
+      await completeLateExec();
+    }
+    const automation = params.followupRun.run.scheduledAutomation;
+    const invocation = automation
+      ? getAgentRunContext(runId)?.cronRunsByJobId?.get(automation.job.id)
+      : undefined;
+    if (automation && invocation) {
+      invocation.closed = true;
+      if (result.outcome.kind === "settled") {
+        result.outcome.automation = {
+          result: invocation.result,
+          includeReasoning:
+            automation.job.payload.kind === "agentTurn" &&
+            automation.job.payload.includeReasoning === true,
+        };
+      }
+    }
+    await sourceContinuation?.settle(result);
     await recordAgentTurnExecutionOutcome(params, result);
     terminalRecorded = true;
-    await recordSessionEventTerminalOutcome(eventExecution, runId, result);
+    await recordSessionEventTerminalOutcome(eventExecution, runId, result, params.replyOperation);
     return result;
   } catch (error) {
+    eventExecution?.onFailed?.(error);
     if (!terminalRecorded) {
       await recordAgentTurnExecutionOutcome(params, undefined);
-      await recordSessionEventTerminalOutcome(eventExecution, runId, undefined);
+      await recordSessionEventTerminalOutcome(
+        eventExecution,
+        runId,
+        undefined,
+        params.replyOperation,
+      );
     }
     throw error;
+  } finally {
+    try {
+      source.close();
+    } finally {
+      sourceContinuation?.close();
+    }
   }
 }

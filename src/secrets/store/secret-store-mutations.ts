@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { createSqliteWorkerWriteAdmission } from "../../infra/sqlite-worker-store.js";
 import { registerSecretValueForRedaction } from "../../logging/secret-redaction-registry.js";
 import type { OpenClawStateDatabaseOptions } from "../../state/openclaw-state-db.js";
 import { captureOpenClawStateWorkerContext } from "../../state/openclaw-state-worker-context.js";
-import type { OpenClawStateWorkerContext } from "../../state/openclaw-state-worker-context.types.js";
 import { runOpenClawStateWorkerOperation } from "../../state/openclaw-state-worker-store.js";
+import { secretStoreWriteAdmission as admission } from "./secret-store-admission.js";
+import { observeSecretStoreMutation } from "./secret-store-changes.js";
 import { assertSecretStoreValue } from "./secret-store-validation.js";
 import type {
+  SecretStoreAllowedHostsExpectation,
   SecretStoreBatchWriteParams as KernelBatchParams,
   SecretStoreWriteParams as KernelWriteParams,
   SecretStoreWriteSnapshot,
@@ -20,19 +21,6 @@ type WorkerWriteOptions = {
 export type SecretStoreWriteParams = Omit<KernelWriteParams, "database"> & WorkerWriteOptions;
 export type SecretStoreBatchWriteParams = Omit<KernelBatchParams, "database"> & WorkerWriteOptions;
 
-function admission(context: OpenClawStateWorkerContext, assertCallerCurrent?: () => void) {
-  const assertCurrent = () => {
-    context.admission.assertCurrent();
-    assertCallerCurrent?.();
-  };
-  return {
-    assertCurrent,
-    createAdmission: createSqliteWorkerWriteAdmission(assertCurrent, [
-      context.admission.databasePath,
-    ]),
-  };
-}
-
 function write(params: SecretStoreBatchWriteParams, capturePrevious: boolean) {
   const context = captureOpenClawStateWorkerContext(params.database);
   const { database: _database, assertCurrent, ...input } = params;
@@ -44,21 +32,25 @@ function write(params: SecretStoreBatchWriteParams, capturePrevious: boolean) {
       registerSecretValueForRedaction(entry.expectedValue);
     }
   }
-  const result = runOpenClawStateWorkerOperation(
-    context,
-    async (scope) => {
-      const results = await scope.execute({
-        type: "secrets.write",
-        input: { ...captured, capturePrevious, now },
-      });
-      for (const written of results) {
-        if (written.previous) {
-          registerSecretValueForRedaction(written.previous.value);
+  const result = observeSecretStoreMutation(
+    runOpenClawStateWorkerOperation(
+      context,
+      async (scope) => {
+        const results = await scope.execute({
+          type: "secrets.write",
+          input: { ...captured, capturePrevious, now },
+        });
+        for (const written of results) {
+          if (written.previous) {
+            registerSecretValueForRedaction(written.previous.value);
+          }
         }
-      }
-      return results;
-    },
-    admission(context, assertCurrent),
+        return results;
+      },
+      admission(context, assertCurrent),
+    ),
+    context.admission.databasePath,
+    captured.entries.map((entry) => entry.name),
   );
   return { context, result };
 }
@@ -88,18 +80,21 @@ export async function deleteSecretStoreEntry(
 ): Promise<void> {
   const context = captureOpenClawStateWorkerContext(params.database);
   const input = { scope: { ...params.scope }, name: params.name, now: Date.now() };
-  await runOpenClawStateWorkerOperation(
-    context,
-    (owner) =>
-      owner.execute({
-        type: "secrets.delete",
-        input,
-      }),
-    admission(context, params.assertCurrent),
+  await observeSecretStoreMutation(
+    runOpenClawStateWorkerOperation(
+      context,
+      (owner) =>
+        owner.execute({
+          type: "secrets.delete",
+          input,
+        }),
+      admission(context, params.assertCurrent),
+    ),
+    context.admission.databasePath,
+    [params.name],
   );
 }
 
-/** Compensation stays bound to the original physical store and exact writer. */
 export async function writeSecretStoreEntryWithRollback(params: SecretStoreWriteParams) {
   const { scope, database, updatedBy, inheritExistingKind, assertCurrent, ...entry } = params;
   const capturedScope = { ...scope };
@@ -124,32 +119,29 @@ export async function writeSecretStoreEntryWithRollback(params: SecretStoreWrite
   return {
     rollback: () => {
       const now = Date.now();
-      return (rollback ??= runOpenClawStateWorkerOperation(
-        pending.context,
-        (owner) =>
-          owner.execute({
-            type: "secrets.rollback",
-            input: {
-              scope: capturedScope,
-              name: entry.name,
-              expectedUpdatedBy: writer,
-              previous,
-              now,
-            },
-          }),
-        // Exact-write compensation retains cleanup authority after the requester ends.
-        admission(pending.context),
+      return (rollback ??= observeSecretStoreMutation(
+        runOpenClawStateWorkerOperation(
+          pending.context,
+          (owner) =>
+            owner.execute({
+              type: "secrets.rollback",
+              input: {
+                scope: capturedScope,
+                name: entry.name,
+                expectedUpdatedBy: writer,
+                previous,
+                now,
+              },
+            }),
+          admission(pending.context),
+        ),
+        pending.context.admission.databasePath,
+        [entry.name],
       ));
     },
   };
 }
 
-/**
- * Saves a secret for one config key in a fresh team-store entry through the
- * state worker and returns the entry name. `assertCurrent` is the requester's
- * live authority; the worker checks it again at transaction and commit
- * admission, so a revoked request writes nothing.
- */
 export async function writeSecretStoreEntryForConfigRef(params: {
   baseName: string;
   value: string;
@@ -183,6 +175,7 @@ export async function updateSecretStoreAllowedHosts(
     "scope" | "name" | "database" | "assertCurrent" | "updatedBy"
   > & {
     allowedHosts: readonly string[];
+    expectedEntry?: SecretStoreAllowedHostsExpectation;
   },
 ): Promise<void> {
   const context = captureOpenClawStateWorkerContext(params.database);

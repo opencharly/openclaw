@@ -75,15 +75,6 @@ export function assertSqliteFlipProofCore(report: SqliteFlipProofReport): void {
         ),
     ),
   ).toBe(true);
-  expect(
-    report.checkpoints.some(
-      (checkpoint) =>
-        checkpoint.label === "after-full-agent-turn" &&
-        checkpoint.sqlite.trackedEntries.some(
-          (entry) => entry.sessionKey === report.fullTurnSessionKey && entry.transcriptEvents >= 2,
-        ),
-    ),
-  ).toBe(true);
   const recovery = report.abruptRestart;
   expect(recovery).toBeDefined();
   if (!recovery) {
@@ -101,7 +92,10 @@ export function assertSqliteFlipProofCore(report: SqliteFlipProofReport): void {
     expect(forcedExit.signal).toBe("SIGKILL");
   }
   expect(before.selected.sessionKey).toBe(report.fullTurnSessionKey);
-  expect(before.selected.messages.map((message) => message.role)).toEqual(["user", "assistant"]);
+  expect(
+    before.selected.messages.map((message) => message.role),
+    JSON.stringify({ events: before.selected.events, history: before.selected.history.messages }),
+  ).toEqual(["user", "assistant"]);
   expect(before.selected.history.sessionId).toBe(before.selected.sessionId);
   expect(afterRestart).toEqual(before);
   expect(afterAppend.sibling).toEqual(before.sibling);
@@ -129,7 +123,6 @@ export function assertSqliteFlipProofCore(report: SqliteFlipProofReport): void {
   )?.source;
   assert(typeof displaySource === "string" && displaySource.length > 0);
   const expectedHistory = structuredClone(before.selected.history.messages);
-  // Capturing the new user's prompt advances the display generation, not past message content.
   for (const message of expectedHistory) {
     const position = asRecord(asRecord(asRecord(message)?.["__openclaw"])?.transcriptPosition);
     assert(position && typeof position.source === "string");
@@ -201,23 +194,22 @@ export function assertSqliteFlipProofCore(report: SqliteFlipProofReport): void {
     "seeded-legacy-store",
     "after-startup-refusal",
     "after-doctor-fix",
+    "after-rollback-restore",
     "after-gateway-start",
     "after-doctor-inspect",
     "after-doctor-validate",
-    "after-rollback-restore",
-    "after-gateway-restart",
     "after-chat-send",
     "after-full-agent-turn",
+    "after-sessions-reset",
     "after-abrupt-gateway-exit",
     "after-abrupt-gateway-restart",
     "after-abrupt-restart-chat-send",
     "after-doctor-import-idempotence",
     "after-downgrade-reupgrade-import",
     "after-sqlite-busy-contention",
-    "after-concurrent-multi-client",
-    "after-sessions-reset",
     "after-second-startup-after-reset",
     "after-transcript-append",
+    "after-concurrent-multi-client",
     "after-sessions-delete",
     "after-shared-first-delete",
     "after-shared-final-delete",

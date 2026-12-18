@@ -4,13 +4,13 @@ import {
   type SqliteWorkerAdmissionRequest,
   type SqliteWorkerOperationAdmission,
 } from "../../infra/sqlite-worker-operation-admission.js";
+import type { SqliteWorkerOperationSettlement } from "../../infra/sqlite-worker-operation-settlement.js";
 import type { OpenClawStateWorkerContext } from "../../state/openclaw-state-worker-context.types.js";
 import { runOpenClawStateWorkerOperation } from "../../state/openclaw-state-worker-store.js";
 import type { DomainScope } from "../../state/openclaw-state-worker-store.types.js";
 
 type Publication = { commit(): void; rollback(): void; invalidate(): void };
 
-/** Admission fences precede the native commit; only its receipt publishes authority. */
 export function createPlacementWorkerMutation<Receipt>(params: {
   context: OpenClawStateWorkerContext;
   label: string;
@@ -19,7 +19,10 @@ export function createPlacementWorkerMutation<Receipt>(params: {
   assertCurrent?: () => void;
   assertGrantCurrent?: () => void;
   admissionFacts?(request: SqliteWorkerAdmissionRequest): unknown;
-  stageCommit(facts: unknown): Publication | undefined;
+  stageCommit(
+    facts: unknown,
+    nativeSettlement: Promise<SqliteWorkerOperationSettlement>,
+  ): Publication | undefined;
   readReceipt(facts: unknown, publication: Publication | undefined): Receipt | undefined;
   publish?(receipt: Receipt): void;
   recoverUnknown?(
@@ -68,7 +71,7 @@ export function createPlacementWorkerMutation<Receipt>(params: {
           async (scope) => publish(await operation(scope)),
           {
             assertCurrent: check,
-            createAdmission: () => {
+            createAdmission: (retainedAdmission) => {
               let stage: "transaction" | "commit" = "transaction";
               admission = createSqliteWorkerOperationAdmission((request, grant) => {
                 if (params.orderedAdmission && request.stage !== stage) {
@@ -80,7 +83,7 @@ export function createPlacementWorkerMutation<Receipt>(params: {
                   ? params.admissionFacts(request)
                   : request.facts;
                 if (request.stage === "commit") {
-                  publication = params.stageCommit(facts) ?? publication;
+                  publication = params.stageCommit(facts, retainedAdmission.settled) ?? publication;
                 }
                 if (!grant()) {
                   publication?.rollback();
@@ -96,8 +99,6 @@ export function createPlacementWorkerMutation<Receipt>(params: {
                   publication?.invalidate();
                   throw new Error(`${params.label} committed receipt is invalid`);
                 }
-                // Settlement-dependent waiters must not enqueue work on a transport whose reply
-                // can still fail; committed authority itself is already available to consumers.
                 install();
               });
               return { nativeLocations: [params.nativeLocation], admission };

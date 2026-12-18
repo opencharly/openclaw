@@ -3,7 +3,7 @@ import {
   readPositiveIntegerParam,
   resolveReactionMessageId,
 } from "openclaw/plugin-sdk/channel-actions";
-import type { ChannelMessageActionAdapter } from "openclaw/plugin-sdk/channel-contract";
+import type { ChannelMessageActionContext } from "openclaw/plugin-sdk/channel-contract";
 import { createChatChannelPlugin } from "openclaw/plugin-sdk/channel-core";
 import {
   createAccountStatusSink,
@@ -20,10 +20,7 @@ import {
 import { normalizeMessagePresentation } from "openclaw/plugin-sdk/interactive-runtime";
 import { createLazyRuntimeNamedExport } from "openclaw/plugin-sdk/lazy-runtime";
 import { createComputedAccountStatusAdapter } from "openclaw/plugin-sdk/status-helpers";
-import {
-  normalizeOptionalString,
-  normalizeStringEntries,
-} from "openclaw/plugin-sdk/string-coerce-runtime";
+import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { textResult } from "openclaw/plugin-sdk/tool-results";
 import { msteamsDirectoryContractPlugin } from "../directory-contract-api.js";
 import type { ChannelOutboundAdapter, ChannelPlugin } from "../runtime-api.js";
@@ -58,6 +55,7 @@ import {
 } from "./approval-native.js";
 import { collectMSTeamsSecurityWarnings, type ResolvedMSTeamsAccount } from "./channel-config.js";
 import { describeMSTeamsMessageTool } from "./channel-message-tool.js";
+import { msteamsMessagingAdapter } from "./channel-messaging.js";
 import { msteamsSetupPlugin } from "./channel.setup.js";
 import { msteamsDoctor } from "./doctor.js";
 import {
@@ -76,13 +74,11 @@ import {
 import {
   normalizeMSTeamsMessagingTarget,
   normalizeMSTeamsUserInput,
-  looksLikeMSTeamsTargetId,
   parseMSTeamsConversationId,
   parseMSTeamsTeamChannelInput,
   resolveMSTeamsChannelAllowlist,
   resolveMSTeamsUserAllowlist,
 } from "./resolve-allowlist.js";
-import { inferMSTeamsTargetChatType, resolveMSTeamsOutboundSessionRoute } from "./session-route.js";
 const TEAMS_GRAPH_PERMISSION_HINTS: Record<string, string> = {
   "ChannelMessage.Read.All": "channel history",
   "Chat.Read.All": "chat history",
@@ -140,8 +136,6 @@ function resolveGraphActionTarget(
   const currentChannelTarget = currentChannelId?.trim();
   const currentGraphTarget = currentGraphChannelId?.trim();
   if (explicitTarget) {
-    // Current-conversation aliases need the prepared Graph route, including
-    // targets materialized by core before plugin dispatch.
     if (
       currentChatType === "channel" &&
       currentGraphTarget &&
@@ -160,26 +154,35 @@ function resolveGraphActionTarget(
   return currentChatType === "channel" ? "" : (currentChannelTarget ?? "");
 }
 
-function resolveMSTeamsActionMessageId(
-  ctx: Parameters<NonNullable<ChannelMessageActionAdapter["handleAction"]>>[0],
+function resolveMSTeamsActionMessage(
+  ctx: Pick<ChannelMessageActionContext, "params" | "toolContext">,
   to: string,
   allowCurrentMessageIdFallback = false,
-): string {
+): { messageId: string; threadRootId?: string } {
   const canUseCurrentMessageId =
     allowCurrentMessageIdFallback &&
     msteamsContextTargetsMatch(to, {
-      currentChannelId: ctx.toolContext?.currentChannelId ?? undefined,
+      currentChannelId: ctx.toolContext?.currentChannelId,
       currentMessagingTarget:
         normalizeOptionalString(ctx.toolContext?.currentGraphChannelId) ??
         normalizeOptionalString(ctx.toolContext?.currentMessagingTarget),
     });
-  const messageId = canUseCurrentMessageId
+  const resolved = canUseCurrentMessageId
     ? resolveReactionMessageId({
         args: ctx.params,
-        toolContext: { currentMessageId: ctx.toolContext?.currentMessageId ?? undefined },
+        toolContext: { currentMessageId: ctx.toolContext?.currentMessageId },
       })
     : (normalizeOptionalString(ctx.params.messageId) ?? "");
-  return messageId == null ? "" : String(messageId).trim();
+  const messageId = resolved == null ? "" : String(resolved).trim();
+  const currentMessageId = ctx.toolContext?.currentMessageId;
+  const threadRootId =
+    canUseCurrentMessageId &&
+    ctx.toolContext?.currentChatType === "channel" &&
+    currentMessageId != null &&
+    messageId === String(currentMessageId).trim()
+      ? normalizeOptionalString(ctx.toolContext.currentThreadTs)
+      : undefined;
+  return { messageId, ...(threadRootId ? { threadRootId } : {}) };
 }
 
 const msteamsChannelOutbound: ChannelOutboundAdapter = {
@@ -234,17 +237,7 @@ export const msteamsPlugin: ChannelPlugin<ResolvedMSTeamsAccount, ProbeMSTeamsRe
       },
       approvalCapability: msTeamsApprovalCapability,
       doctor: msteamsDoctor,
-      messaging: {
-        targetPrefixes: ["msteams", "teams"],
-        directTargetStyle: "user-prefixed",
-        normalizeTarget: normalizeMSTeamsMessagingTarget,
-        inferTargetChatType: ({ to }) => inferMSTeamsTargetChatType(to),
-        resolveOutboundSessionRoute: resolveMSTeamsOutboundSessionRoute,
-        targetResolver: {
-          looksLikeId: looksLikeMSTeamsTargetId,
-          hint: "<conversationId|user:ID|conversation:ID>",
-        },
-      },
+      messaging: msteamsMessagingAdapter,
       message: msteamsMessageAdapter,
       directory: createChannelDirectoryAdapter({
         ...msteamsDirectoryContractPlugin.directory,
@@ -466,7 +459,6 @@ export const msteamsPlugin: ChannelPlugin<ResolvedMSTeamsAccount, ProbeMSTeamsRe
             return jsonMSTeamsConversationResult(result.conversationId);
           }
 
-          // Normal message-tool search/member-info use channelId as their conversation filter.
           const graphParams =
             ctx.action === "search" || ctx.action === "member-info"
               ? {
@@ -486,7 +478,11 @@ export const msteamsPlugin: ChannelPlugin<ResolvedMSTeamsAccount, ProbeMSTeamsRe
 
           if (ctx.action === "read" || ctx.action === "pin" || ctx.action === "reactions") {
             const action = ctx.action;
-            const messageId = resolveMSTeamsActionMessageId(ctx, graphTo, action === "reactions");
+            const { messageId, threadRootId } = resolveMSTeamsActionMessage(
+              ctx,
+              graphTo,
+              action === "reactions",
+            );
             if (!graphTo || !messageId) {
               return actionError(
                 `${{ read: "Read", pin: "Pin", reactions: "Reactions" }[action]} requires a target (to) and messageId.`,
@@ -494,7 +490,13 @@ export const msteamsPlugin: ChannelPlugin<ResolvedMSTeamsAccount, ProbeMSTeamsRe
             }
             const to = await authorizeActionTarget(graphTo);
             const runtime = await loadMSTeamsChannelRuntime();
-            const params = { cfg: ctx.cfg, accountId: actionAccountId, to, messageId };
+            const params = {
+              cfg: ctx.cfg,
+              accountId: actionAccountId,
+              to,
+              messageId,
+              threadRootId,
+            };
             if (action === "read") {
               const message = await runtime.getMessageMSTeams(params);
               return jsonMSTeamsOkActionResult(action, { message });
@@ -535,7 +537,7 @@ export const msteamsPlugin: ChannelPlugin<ResolvedMSTeamsAccount, ProbeMSTeamsRe
           }
 
           if (ctx.action === "react") {
-            const messageId = resolveMSTeamsActionMessageId(ctx, graphTo, true);
+            const { messageId, threadRootId } = resolveMSTeamsActionMessage(ctx, graphTo, true);
             if (!graphTo || !messageId) {
               return actionError("React requires a target (to) and messageId.");
             }
@@ -561,6 +563,7 @@ export const msteamsPlugin: ChannelPlugin<ResolvedMSTeamsAccount, ProbeMSTeamsRe
               accountId: actionAccountId,
               to,
               messageId,
+              threadRootId,
               reactionType: emoji,
             });
             return jsonMSTeamsActionResult("react", {
@@ -701,7 +704,6 @@ export const msteamsPlugin: ChannelPlugin<ResolvedMSTeamsAccount, ProbeMSTeamsRe
             return jsonMSTeamsOkActionResult("renameGroup", result);
           }
 
-          // Return null to fall through to default handler
           return null as never;
         }),
       },
@@ -725,8 +727,8 @@ export const msteamsPlugin: ChannelPlugin<ResolvedMSTeamsAccount, ProbeMSTeamsRe
           }
           const graph = probe?.graph;
           if (graph) {
-            const roles = Array.isArray(graph.roles) ? normalizeStringEntries(graph.roles) : [];
-            const scopes = Array.isArray(graph.scopes) ? normalizeStringEntries(graph.scopes) : [];
+            const roles = graph.roles ?? [];
+            const scopes = graph.scopes ?? [];
             const formatPermission = (permission: string) => {
               const hint = TEAMS_GRAPH_PERMISSION_HINTS[permission];
               return hint ? `${permission} (${hint})` : permission;
@@ -816,8 +818,6 @@ export const msteamsPlugin: ChannelPlugin<ResolvedMSTeamsAccount, ProbeMSTeamsRe
           context.MessageThreadId != null
             ? normalizeOptionalString(String(context.MessageThreadId))
             : undefined;
-        // Prefer MessageThreadId (root). ReplyToId fallback is channel-only — DM/group
-        // quote replies must not inherit ambient thread metadata for dedupe.
         const currentThreadTs =
           messageThreadId ?? (isChannel ? normalizeOptionalString(context.ReplyToId) : undefined);
         return {
@@ -844,4 +844,3 @@ export const msteamsPlugin: ChannelPlugin<ResolvedMSTeamsAccount, ProbeMSTeamsRe
     },
     outbound: msteamsChannelOutbound,
   });
-/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

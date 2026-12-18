@@ -4,6 +4,7 @@ import {
   readStringField as readString,
 } from "openclaw/plugin-sdk/string-coerce-runtime";
 import {
+  findCodexNativeSuccessorTurn,
   normalizeIdentifier,
   readThreadParentThreadId,
   readThreadSpawnSource,
@@ -43,6 +44,14 @@ export class CodexNativeSubagentHistoryRecovery {
     );
   }
 
+  async isNativeChildThread(threadId: string): Promise<boolean> {
+    if (this.knownChildren.has(threadId)) {
+      return true;
+    }
+    const response = await this.requestThreadRead(threadId, false);
+    return response.thread.id === threadId && Boolean(readThreadParentThreadId(response.thread));
+  }
+
   async read(
     assignment: NativeSubagentAssignment,
     options: {
@@ -54,8 +63,6 @@ export class CodexNativeSubagentHistoryRecovery {
   ): Promise<ThreadRecovery> {
     const { childThreadId } = assignment;
     const { recordedCompletion } = options;
-    // Fresh threads can expose lineage before includeTurns history is materialized.
-    // Register that lineage now so the normal child backoff owns later full reads.
     const response = await this.requestThreadRead(childThreadId, true).catch(() =>
       this.requestThreadRead(childThreadId, false),
     );
@@ -66,14 +73,12 @@ export class CodexNativeSubagentHistoryRecovery {
     const rawTurns = Array.isArray(thread.turns) ? thread.turns : [];
     if (options.predecessorNativeTurnId) {
       const turns = rawTurns.filter(isJsonObject);
-      const predecessor = turns.findIndex(
-        (turn) => readString(turn, "id") === options.predecessorNativeTurnId,
-      );
-      const target = turns.findIndex((turn) => readString(turn, "id") === assignment.nativeTurnId);
       if (
-        predecessor < 0 ||
-        target <= predecessor ||
-        !["completed", "failed"].includes(readString(turns[predecessor], "status") ?? "")
+        !findCodexNativeSuccessorTurn(
+          turns,
+          options.predecessorNativeTurnId,
+          assignment.nativeTurnId,
+        )
       ) {
         return { resumable: false, threadState: "unavailable", observedPendingTurns: [] };
       }
@@ -81,8 +86,6 @@ export class CodexNativeSubagentHistoryRecovery {
     let initialTurnId: string | undefined;
     if (options.initialAssignment && !assignment.nativeTurnId && !recordedCompletion) {
       const forkedFromId = readString(thread, "forkedFromId");
-      // Fork history contains a parent's immutable prefix, not child results.
-      // Only an observed turn or native completion receipt can anchor that child.
       initialTurnId = forkedFromId
         ? undefined
         : readString(
@@ -128,8 +131,6 @@ export class CodexNativeSubagentHistoryRecovery {
     } else if (turnId) {
       const turns = rawTurns.filter(isJsonObject);
       let index = turns.findIndex((turn) => readString(turn, "id") === turnId);
-      // A missed resume notification can leave an unfinished assignment on an
-      // interrupted turn. Stop at its first terminal turn, before any later assignment.
       while (
         options.resumeInterrupted &&
         index >= 0 &&
@@ -156,8 +157,6 @@ export class CodexNativeSubagentHistoryRecovery {
       threadStatus === "systemerror" &&
       (!turnId || (threadState === "unavailable" && !recovery.completion))
     ) {
-      // The pinned protocol's paged history distinguishes the failed current
-      // turn from earlier persisted results.
       const turnsResponse = await this.client
         .request(
           "thread/turns/list",
@@ -195,8 +194,6 @@ export class CodexNativeSubagentHistoryRecovery {
         latestTurnStatus !== "inprogress" &&
         (!turnId || (!latestTurn && unresolvedCurrentAssignment))
       ) {
-        // A missing live snapshot must still settle: retry briefly, then report
-        // the current assignment's error without failing an older pending result.
         fallbackCompletion = systemErrorFallbackCompletion(childThreadId);
       }
     }
@@ -316,7 +313,6 @@ export function readTurnCompletion(
       ...timestamp,
     };
   }
-  // Interrupted subagents remain resumable until a later authoritative terminal turn.
   return undefined;
 }
 

@@ -1,80 +1,207 @@
+import { setTimeout as delay } from "node:timers/promises";
+import { classifyGatewayStorageFailure } from "../../infra/sqlite-error-diagnostics.js";
+import { trackAsyncWork } from "../../shared/async-work-scope.js";
 import { captureOpenClawStateWorkerContext } from "../../state/openclaw-state-worker-context.js";
 import { executeOpenClawStateWorker } from "../../state/openclaw-state-worker-store.js";
 import { clearCronJobActive, isCronActiveJobMarkerCurrent } from "../active-jobs.js";
-import { noteCronJobsStoreCommit } from "../store.js";
-import { cronStoreKey } from "../store/key.js";
+import { resolveCronRunErrorReason } from "../run-error-reason.js";
+import { getCronJobsStoreRevision, noteCronJobsStoreCommit } from "../store.js";
 import { cronRunResultEvent } from "../store/run-result.js";
+import type { CronJob } from "../types.js";
 import { needsCronTimerMaintenance } from "./jobs-scheduling.js";
 import { locked } from "./locked.js";
 import { clearManualCronJobActive, maybeNotifyManualIsolatedSetupTimeout } from "./ops-shared.js";
+import { wakeCronRunQueues } from "./run-queue-wake.js";
 import {
   applyCronRuntimeRowsToState,
   publishDurableNextRunChanges,
 } from "./runtime-publication.js";
 import { recomputeUnownedCronSchedules } from "./schedule-maintenance.js";
 import { cronFailureNotificationEventContext, emit, type CronServiceState } from "./state.js";
-import { ensureLoaded, runPostPersistCronNotifications } from "./store.js";
+import {
+  ensureLoaded,
+  noteLoadedCronStoreCommit,
+  runPostPersistCronNotifications,
+} from "./store.js";
 import type { TimedCronRunOutcome } from "./timer-execution-timeout.js";
+import { rescheduleDeferredNotices } from "./wake.js";
 
 type CompletedCronRunOutcomeFinalizationOptions = {
-  clearOnFailure?: boolean;
   discardWhenStopped?: boolean;
-  repairFutureCronNextRunAtMs?: boolean;
-  onRequestedRunFinalized?: () => void;
+  onReceiptSettlement?: (settlement: Promise<void>) => void;
 };
 
-/** Sends terminal facts to the worker; the host only publishes committed results. */
+async function retryContendedFinalization<T>(
+  write: () => Promise<T>,
+  canRetry: () => boolean,
+): Promise<T> {
+  for (;;) {
+    try {
+      return await write();
+    } catch (error) {
+      if (classifyGatewayStorageFailure(error) === undefined || !canRetry()) {
+        throw error;
+      }
+      await delay(250);
+    }
+  }
+}
+
 export async function finalizeCompletedCronRunOutcomes(
   state: CronServiceState,
-  outcomes: readonly TimedCronRunOutcome[],
+  results: readonly TimedCronRunOutcome[],
   opts?: CompletedCronRunOutcomeFinalizationOptions,
 ): Promise<TimedCronRunOutcome[]> {
-  if (!outcomes.length) {
+  if (!results.length) {
     return [];
   }
   const context =
-    outcomes.find((outcome) => outcome.runReceiptContext)?.runReceiptContext ??
+    results.find((outcome) => outcome.runReceiptContext)?.runReceiptContext ??
     captureOpenClawStateWorkerContext();
-  const storeKey = cronStoreKey(state.deps.storePath);
   const canPublish = (outcome: TimedCronRunOutcome) =>
-    !(state.stopped && opts?.discardWhenStopped) &&
+    !(state.stopped && !state.handedOver && opts?.discardWhenStopped) &&
     isCronActiveJobMarkerCurrent(outcome.activeJobMarker);
+  const outcomes: TimedCronRunOutcome[] = [];
+  for (const outcome of results) {
+    if (
+      !outcome.executionSettlement ||
+      outcome.status !== "error" ||
+      outcome.hadPotentialSideEffects
+    ) {
+      outcomes.push(outcome);
+      continue;
+    }
+    const { executionSettlement, ...result } = outcome;
+    if (outcome.request && outcome.isolatedAgentSetupTimeout && canPublish(outcome)) {
+      maybeNotifyManualIsolatedSetupTimeout(state, {
+        jobId: outcome.jobId,
+        job: outcome.request.executionJob,
+        isolatedAgentSetupTimeout: outcome.isolatedAgentSetupTimeout,
+      });
+    }
+    const settlement = trackAsyncWork(async () => {
+      const [settled] = await Promise.allSettled([executionSettlement]);
+      await finalizeCompletedCronRunOutcomes(
+        state,
+        [
+          {
+            ...result,
+            runReceiptContext: result.runReceiptContext ?? context,
+            hadPotentialSideEffects:
+              result.hadPotentialSideEffects ||
+              (settled.status === "fulfilled" && settled.value?.hadPotentialSideEffects === true),
+          },
+        ],
+        opts,
+      );
+      wakeCronRunQueues(state);
+    }).catch((error: unknown) => {
+      state.deps.log.warn(
+        { jobId: outcome.jobId, err: String(error) },
+        "cron: execution settlement failed",
+      );
+    });
+    opts?.onReceiptSettlement?.(settlement);
+  }
+  if (!outcomes.length) {
+    return [];
+  }
+  const storeKey = state.deps.storeKey;
   const finalized: TimedCronRunOutcome[] = [];
   let committedSuccessfully = false;
+  const canRetry = () => !state.stopped || state.handedOver === true;
   try {
-    const committed = await locked(state, async () => {
-      await ensureLoaded(state, { forceReload: true });
+    const commit = async () => {
+      if (!state.store) {
+        await ensureLoaded(state);
+      }
+      const observedRevision = getCronJobsStoreRevision(storeKey);
+      const input = {
+        storeKey,
+        snapshot: {
+          nowMs: state.deps.nowMs(),
+          defaultAgentId: state.deps.resolveDefaultAgentId?.() ?? state.deps.defaultAgentId,
+          cronConfig: state.deps.cronConfig,
+          userTimezone: state.deps.resolveUserTimezone?.(),
+          outcomes: outcomes.map(
+            ({
+              activeJobMarker,
+              runReceiptContext: _context,
+              executionSettlement,
+              request,
+              ...completed
+            }) => ({
+              ...completed,
+              onceIntervalChangeId: activeJobMarker?.onceIntervalChangeId,
+              onceDisarmBlocked: activeJobMarker?.onceNonTimingEdit?.completion === "blocked",
+              executionPending: executionSettlement !== undefined,
+              errorReason: resolveCronRunErrorReason(
+                cronRunResultEvent(completed.job, completed).error,
+                completed.provider,
+                completed.errorClassification,
+              ),
+              activeJobMarker: activeJobMarker && {
+                jobRemoved: activeJobMarker.jobRemoved,
+                scheduleMutated:
+                  activeJobMarker.onceNonTimingEdit?.retryReplacement && completed.status !== "ok"
+                    ? (true as const)
+                    : activeJobMarker.scheduleMutated,
+                triggerMutated: activeJobMarker.triggerMutated,
+              },
+              request: request && {
+                preserveCadence: request.preserveCadence,
+                onExitWatcherCompletion: request.onExitWatcherCompletion,
+                scheduleOwnershipAtMs: request.scheduleOwnershipAtMs,
+                runId: request.runId,
+              },
+            }),
+          ),
+        },
+      };
       const { outcome: result } = await executeOpenClawStateWorker(context, {
         type: "cron.finalizeRuns",
-        input: {
-          storeKey,
-          snapshot: {
-            nowMs: state.deps.nowMs(),
-            defaultAgentId: state.deps.resolveDefaultAgentId?.() ?? state.deps.defaultAgentId,
-            cronConfig: state.deps.cronConfig,
-            failureRepairTimeoutMs: state.deps.failureRepairTimeoutMs,
-            outcomes: outcomes.map(
-              ({ activeJobMarker, runReceiptContext: _context, request, ...completed }) => ({
-                ...completed,
-                activeJobMarker: activeJobMarker && {
-                  jobRemoved: activeJobMarker.jobRemoved,
-                  scheduleMutated: activeJobMarker.scheduleMutated,
-                  triggerMutated: activeJobMarker.triggerMutated,
-                },
-                request: request && {
-                  preserveCadence: request.preserveCadence,
-                  onExitWatcherCompletion: request.onExitWatcherCompletion,
-                  scheduleOwnershipAtMs: request.scheduleOwnershipAtMs,
-                  runId: request.runId,
-                },
-              }),
-            ),
-          },
-        },
+        input,
       });
       committedSuccessfully = true;
-      if (result.changed) {
-        noteCronJobsStoreCommit(storeKey);
+      for (const [index, outcome] of outcomes.entries()) {
+        if (
+          result.upsertedJobs.some(
+            (job) =>
+              job.state.restartResume?.phase === "pending" &&
+              job.state.restartResume.receiptId === outcome.runReceipt?.receiptId,
+          )
+        ) {
+          continue;
+        }
+        if (!outcome.executionSettlement || !outcome.runReceipt) {
+          continue;
+        }
+        const settlement = trackAsyncWork(async () => {
+          await Promise.allSettled([outcome.executionSettlement]);
+          const receiptInput = {
+            ...input,
+            snapshot: {
+              ...input.snapshot,
+              receiptOnly: true,
+              outcomes: [{ ...input.snapshot.outcomes[index]!, executionPending: false }],
+            },
+          };
+          await retryContendedFinalization(
+            () =>
+              executeOpenClawStateWorker(context, {
+                type: "cron.finalizeRuns",
+                input: receiptInput,
+              }),
+            canRetry,
+          );
+          wakeCronRunQueues(state);
+        }).catch((error: unknown) => {
+          state.deps.log.warn(
+            { jobId: outcome.jobId, err: String(error) },
+            "cron: execution receipt settlement failed",
+          );
+        });
+        opts?.onReceiptSettlement?.(settlement);
       }
       applyCronRuntimeRowsToState(
         state,
@@ -82,8 +209,21 @@ export async function finalizeCompletedCronRunOutcomes(
         result.removedJobs.map((job) => job.id),
         { publish: false },
       );
+      if (result.changed) {
+        noteLoadedCronStoreCommit(state, observedRevision);
+      }
       for (const entry of result.logs) {
         state.deps.log[entry.level](entry.fields, entry.message);
+      }
+      for (const job of result.upsertedJobs) {
+        if (job.state.admissionDeferred) {
+          emit(state, {
+            jobId: job.id,
+            action: "scheduled",
+            job,
+            nextRunAtMs: job.state.nextRunAtMs,
+          });
+        }
       }
       for (const plan of result.eventPlans) {
         const outcome = outcomes[plan.outcomeIndex]!;
@@ -91,14 +231,48 @@ export async function finalizeCompletedCronRunOutcomes(
           continue;
         }
         finalized.push(outcome);
+        const toMs = plan.nextOccurrenceAtMs ?? plan.job.state.nextRunAtMs;
+        const previous = outcome.job.state.nextRunAtMs;
+        let from: CronJob | ReadonlySet<string> | undefined =
+          outcome.activeJobMarker?.deferredNoticeIds;
+        if (outcome.request?.preserveCadence) {
+          const recovered = outcome.status === "ok" && previous !== undefined;
+          from = recovered && toMs !== undefined && toMs < previous ? outcome.job : undefined;
+        }
         if (
-          !(outcome.status === "ok" && outcome.triggerEval?.fired === false) ||
-          outcome.request?.runId
+          toMs !== undefined &&
+          from !== undefined &&
+          !outcome.activeJobMarker?.scheduleMutated &&
+          !outcome.activeJobMarker?.onceNonTimingEdit?.retryReplacement
         ) {
+          try {
+            await rescheduleDeferredNotices(state, plan.job, from, toMs);
+          } catch (error) {
+            state.deps.log.warn(
+              { jobId: plan.job.id, err: String(error) },
+              "cron: deferred notices could not follow the next check",
+            );
+          }
+        }
+        const quietTrigger = outcome.status === "ok" && outcome.triggerEval?.fired === false;
+        if (!quietTrigger || outcome.request?.runId) {
+          let eventContext = cronFailureNotificationEventContext(outcome.failureNotificationDetail);
+          if (quietTrigger) {
+            eventContext = { ...eventContext, quietTrigger: true };
+          }
+          if (outcome.admissionDeferredReason) {
+            eventContext = {
+              ...eventContext,
+              admissionDeferredReason: outcome.admissionDeferredReason,
+            };
+          }
+          state.durableNextRunAtMsByJobId.set(plan.job.id, plan.job.state.nextRunAtMs);
           emit(
             state,
             cronRunResultEvent(plan.job, outcome),
-            cronFailureNotificationEventContext(outcome.failureNotificationDetail),
+            outcome.executionStarted === false
+              ? { ...eventContext, runNotStarted: true }
+              : eventContext,
           );
           if (outcome.request?.terminalTracker) {
             outcome.request.terminalTracker.emitted = true;
@@ -110,7 +284,6 @@ export async function finalizeCompletedCronRunOutcomes(
             job: outcome.request.executionJob,
             isolatedAgentSetupTimeout: outcome.isolatedAgentSetupTimeout,
           });
-          opts?.onRequestedRunFinalized?.();
         }
       }
       for (const job of result.removedJobs) {
@@ -120,8 +293,14 @@ export async function finalizeCompletedCronRunOutcomes(
       }
       publishDurableNextRunChanges({ state, storeJobs: state.store?.jobs ?? [] });
       return result;
-    });
-    // Notification failures cannot hold the writer or undo terminal accounting.
+    };
+    const committed = await retryContendedFinalization(
+      () => locked(state, commit),
+      () => {
+        noteCronJobsStoreCommit(storeKey);
+        return !committedSuccessfully && canRetry();
+      },
+    );
     void runPostPersistCronNotifications(state, committed.notifications).catch((error: unknown) => {
       state.deps.log.warn({ err: String(error) }, "cron: post-run notification failed");
     });
@@ -129,16 +308,15 @@ export async function finalizeCompletedCronRunOutcomes(
       try {
         const request = finalized.find((outcome) => outcome.request);
         const nowMs = state.deps.nowMs();
-        if (request || state.store?.jobs.some((job) => needsCronTimerMaintenance(job, nowMs))) {
+        if (state.store?.jobs.some((job) => needsCronTimerMaintenance(job, nowMs))) {
           await locked(state, () =>
             recomputeUnownedCronSchedules(state, {
               nowMs,
-              repairFutureCronNextRunAtMs: opts?.repairFutureCronNextRunAtMs,
               ...(request
                 ? {
                     recomputeExpired: true,
                     ...(request.request?.preserveCadence
-                      ? { preserveExpiredPacedNextRunJobId: request.jobId }
+                      ? { preserveDisabledJobId: request.jobId }
                       : {}),
                   }
                 : {}),
@@ -154,17 +332,11 @@ export async function finalizeCompletedCronRunOutcomes(
     }
     return finalized;
   } finally {
-    if (!committedSuccessfully) {
-      // A lost reply may hide a committed result. Refresh views without replaying the run.
-      noteCronJobsStoreCommit(storeKey);
-    }
     for (const outcome of outcomes) {
-      if (opts?.clearOnFailure !== false || committedSuccessfully) {
-        if (outcome.request) {
-          clearManualCronJobActive(state, outcome.jobId, outcome.activeJobMarker);
-        } else {
-          clearCronJobActive(outcome.jobId, outcome.activeJobMarker);
-        }
+      if (outcome.request) {
+        clearManualCronJobActive(state, outcome.jobId, outcome.activeJobMarker);
+      } else {
+        clearCronJobActive(outcome.jobId, outcome.activeJobMarker);
       }
     }
   }

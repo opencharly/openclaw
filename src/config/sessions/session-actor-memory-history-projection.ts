@@ -8,12 +8,14 @@ import type {
 } from "../../gateway/session-transcript-read.types.js";
 import {
   SessionTranscriptSourceMessageTooLargeError,
+  resolveTranscriptStandInThresholdBytes,
   SOURCE_PAGE_MAX_BYTES,
   SOURCE_PAGE_MAX_MESSAGES,
 } from "../../gateway/session-transcript-source-pages.js";
 import { jsonUtf8Bytes } from "../../infra/json-utf8-bytes.js";
 import { readNestedToolActivity } from "../../sessions/nested-tool-activity.js";
 import {
+  boundHistoryAnchorPageRange,
   resolveHistoryAnchorPageRange,
   resolveTranscriptPageEnd,
 } from "../../sessions/transcript-anchor-page.js";
@@ -21,26 +23,18 @@ import {
   createTranscriptDisplayPositionFromActivity,
   createTranscriptDisplaySource,
 } from "../../sessions/transcript-display-position.js";
-import type {
-  TranscriptReadWindow,
-  TranscriptReadWindowOptions,
-} from "../../sessions/transcript-read-window.js";
-import { isVisibleTranscriptRecord } from "../../sessions/transcript-visible-record.js";
-import {
-  createVisibleMessageCursor,
-  encodeVisibleMessageCursor,
-  normalizeVisibleDeltaLimits,
-  parseVisibleMessageCursor,
-} from "./session-accessor.sqlite-visible-cursor.js";
+import type { TranscriptReadWindow } from "../../sessions/transcript-read-window.js";
+import { isVisibleTranscriptRecord } from "../../sessions/transcript-record-visibility.js";
 import type {
   SessionTranscriptRawDeltaLimits,
   SessionTranscriptRawDeltaResult,
-  SessionTranscriptVisibleMessageDeltaLimits,
-  SessionTranscriptVisibleMessageDeltaResult,
 } from "./session-accessor.types.js";
 import { readSessionActorMemoryBoundedTail } from "./session-actor-memory-history-facts.js";
 import {
   createSessionActorMemoryHistoryNavigation,
+  memoryHistoryDisplayEvent,
+  memoryHistoryDisplayRowBytes,
+  resolveSessionActorMemoryHistoryStart,
   type SessionActorMemoryHistoryRow,
 } from "./session-actor-memory-history-navigation.js";
 import type { SessionActorMemoryWindow } from "./session-actor-memory-state.js";
@@ -129,93 +123,6 @@ export function readSessionActorMemoryRawDelta(
   };
 }
 
-export function readSessionActorMemoryVisibleDelta(
-  window: SessionActorMemoryWindow,
-  scope: SessionActorMemoryHistoryScope,
-  limits: SessionTranscriptVisibleMessageDeltaLimits,
-): SessionTranscriptVisibleMessageDeltaResult {
-  const { maxBytes, maxMessages } = normalizeVisibleDeltaLimits(limits);
-  const generation = window.hot.transcript.version.generation;
-  const sessionId = window.hot.entry?.sessionId;
-  if (!generation || !sessionId) {
-    return { kind: "missing" };
-  }
-  const initial = createVisibleMessageCursor({ agentId: scope.agentId, sessionId, generation });
-  const reset = (
-    reason: Extract<SessionTranscriptVisibleMessageDeltaResult, { kind: "reset" }>["reason"],
-  ): SessionTranscriptVisibleMessageDeltaResult => ({
-    kind: "reset",
-    cursor: encodeVisibleMessageCursor(initial),
-    reason,
-  });
-  const cursor = limits.cursor === undefined ? initial : parseVisibleMessageCursor(limits.cursor);
-  if (!cursor) {
-    return reset("invalid_cursor");
-  }
-  if (cursor.agentId !== scope.agentId || cursor.sessionId !== sessionId) {
-    return reset("scope_mismatch");
-  }
-  if (cursor.generation !== generation) {
-    return reset("generation_mismatch");
-  }
-  if (
-    scope.readFence &&
-    cursor.lastMessagePosition >= scope.readFence.beforeActiveMessagePosition
-  ) {
-    throw new SessionTranscriptReadFenceError(
-      "Transcript read cursor has crossed the current-turn admission fence",
-    );
-  }
-  const navigation = createSessionActorMemoryHistoryNavigation(window);
-  const messages = navigation.active.filter((row) => row.messagePosition !== null);
-  if (cursor.lastEventSeq >= 0) {
-    const anchor = messages.find((row) => row.rawSeq === cursor.lastEventSeq);
-    if (!anchor) {
-      return reset("anchor_missing");
-    }
-    if (anchor.messagePosition !== cursor.lastMessagePosition) {
-      return reset("anchor_moved");
-    }
-  }
-  let serializedBytes = 0;
-  let hasMore = false;
-  let requiredBytes: number | undefined;
-  let lastEventSeq = cursor.lastEventSeq;
-  let lastMessagePosition = cursor.lastMessagePosition;
-  const events: Extract<SessionTranscriptVisibleMessageDeltaResult, { kind: "page" }>["events"] =
-    [];
-  for (const row of messages) {
-    if (row.messagePosition! <= cursor.lastMessagePosition) {
-      continue;
-    }
-    if (events.length >= maxMessages || serializedBytes + row.serializedBytes > maxBytes) {
-      hasMore = true;
-      if (!events.length) {
-        requiredBytes = row.serializedBytes;
-      }
-      break;
-    }
-    serializedBytes += row.serializedBytes;
-    lastEventSeq = row.rawSeq;
-    lastMessagePosition = row.messagePosition!;
-    events.push({
-      event: row.event,
-      eventSeq: row.rawSeq,
-      seq: row.messagePosition! + 1,
-      parentId: navigation.active[row.activePosition - 1]?.node?.id ?? null,
-    });
-  }
-  return {
-    kind: "page",
-    cursor: encodeVisibleMessageCursor({ ...cursor, lastEventSeq, lastMessagePosition }),
-    events,
-    hasMore,
-    serializedBytes,
-    ...(requiredBytes === undefined ? {} : { requiredBytes }),
-  };
-}
-
-/** History readers borrow rows and materialize only the selected response. */
 export function readSessionActorMemoryProjection(
   window: SessionActorMemoryWindow,
   scope: SessionActorMemoryHistoryScope,
@@ -240,10 +147,24 @@ export function readSessionActorMemoryProjection(
           },
         )
       : undefined;
-  const message = (row: SessionActorMemoryHistoryRow, seq: number) =>
-    projectTranscriptEntryMessage(row.event, seq, position(row));
-  const messages = (rows: SessionActorMemoryHistoryRow[], offset: number) =>
-    rows.map((row, index) => message(row, offset + index + 1)).filter((value) => value !== null);
+  const message = (
+    row: SessionActorMemoryHistoryRow,
+    seq: number,
+    standInAboveBytes = Number.POSITIVE_INFINITY,
+  ) =>
+    projectTranscriptEntryMessage(
+      memoryHistoryDisplayEvent(row, standInAboveBytes),
+      seq,
+      position(row),
+    );
+  const messages = (
+    rows: SessionActorMemoryHistoryRow[],
+    offset: number,
+    standInAboveBytes = Number.POSITIVE_INFINITY,
+  ) =>
+    rows
+      .map((row, index) => message(row, offset + index + 1, standInAboveBytes))
+      .filter((value) => value !== null);
   const deltaCursor = generation
     ? createTranscriptRawDeltaCursor({
         agentId: scope.agentId,
@@ -276,51 +197,39 @@ export function readSessionActorMemoryProjection(
       ? undefined
       : { anchorSeq: seq };
   };
-  const startByBytes = (
-    rows: SessionActorMemoryHistoryRow[],
-    start: number,
-    end: number,
-    maxBytes: number,
-    maxMessages: number,
-    allowOversized: boolean,
-    initialBytes = 0,
-  ) => {
-    let selected = end;
-    let bytes = initialBytes;
-    while (selected > start && end - selected < maxMessages) {
-      const row = rows[selected - 1]!;
-      if ((!allowOversized || selected < end) && bytes + row.serializedBytes > maxBytes) {
-        break;
-      }
-      bytes += row.serializedBytes;
-      selected--;
-    }
-    return selected;
-  };
   const recent = (
-    options: {
-      maxMessages: number;
-      maxBytes?: number;
-      maxLines?: number;
-    } & TranscriptReadWindowOptions,
+    options: Extract<SessionTranscriptProjectionSelection, { kind: "recent" }>["options"],
   ) => {
     const maxMessages = resolveIntegerOption(options.maxMessages, 0, { min: 0, max: 10_000 });
     const maxLines = resolveIntegerOption(options.maxLines, maxMessages * 20 + 20, { min: 0 });
     const changed = change(options.expectedReadWindow);
-    const start =
+    let start =
       !maxMessages || !maxLines
         ? history.length
-        : startByBytes(
+        : resolveSessionActorMemoryHistoryStart(
             history,
             Math.max(0, history.length - maxLines),
             history.length,
-            resolveIntegerOption(options.maxBytes, 8 * 1024 * 1024, { min: 1024 }),
+            Math.min(
+              resolveIntegerOption(options.maxBytes, SOURCE_PAGE_MAX_BYTES, { min: 1024 }),
+              SOURCE_PAGE_MAX_BYTES,
+            ),
             maxMessages,
             true,
           );
+    if (options.sinceUsageBoundary) {
+      // These controls remain in actor history even when older messages are kept.
+      for (let index = history.length - 1; index >= start; index--) {
+        const event = history[index]?.event;
+        if (isRecord(event) && (event.type === "reset" || event.type === "compaction")) {
+          start = index + 1;
+          break;
+        }
+      }
+    }
     const rows = history.slice(start);
     return {
-      messages: messages(rows, start),
+      messages: messages(rows, start, SOURCE_PAGE_MAX_BYTES),
       totalMessages: history.length,
       activeLeafEntryId: tree.leafId,
       displaySource,
@@ -329,6 +238,68 @@ export function readSessionActorMemoryProjection(
       ...(changed ? { windowReset: true } : {}),
       transcriptPath: window.hot.target.sessionKey,
       transcriptSource: "active" as const,
+    };
+  };
+  const readPage = (
+    inputOptions: Extract<SessionTranscriptProjectionSelection, { kind: "page" }>["options"],
+  ) => {
+    let options = inputOptions;
+    const changed = change(options.expectedReadWindow);
+    if (changed) {
+      options = {
+        ...options,
+        captureReadWindow: true,
+        expectedReadWindow: undefined,
+        ...(changed.anchorSeq !== undefined && options.expectedReadWindow?.anchor
+          ? {
+              beforeSeq:
+                options.beforeSeq === undefined
+                  ? undefined
+                  : options.beforeSeq + changed.anchorSeq - options.expectedReadWindow.anchor.seq,
+            }
+          : { beforeSeq: undefined, offset: 0 }),
+      };
+    }
+    const end = resolveTranscriptPageEnd(history.length, options);
+    if (options.recentAtHead && end === history.length) {
+      return {
+        ...recent({ ...options.recentAtHead, captureReadWindow: options.captureReadWindow }),
+        ...(changed ? { windowReset: true } : {}),
+      };
+    }
+    const maxMessages = resolveIntegerOption(options.maxMessages, 0, { min: 0 });
+    const requestedStart = Math.max(0, end - maxMessages);
+    const maxBytes = resolveIntegerOption(options.maxBytes, SOURCE_PAGE_MAX_BYTES, { min: 1024 });
+    const start = resolveSessionActorMemoryHistoryStart(
+      history,
+      requestedStart,
+      end,
+      maxBytes,
+      maxMessages,
+      options.allowOversizedFirst ?? options.maxBytes === undefined,
+      0,
+      options.maxBytes === undefined,
+    );
+    const omittedOversized = maxMessages > 0 && end > 0 && start === end;
+    const consumedStart = omittedOversized ? end - 1 : start;
+    const rows = history.slice(start, end);
+    return {
+      messages: messages(rows, start, resolveTranscriptStandInThresholdBytes(maxBytes)),
+      totalMessages: history.length,
+      activeLeafEntryId: tree.leafId,
+      displaySource,
+      transcriptPath: window.hot.target.sessionKey,
+      transcriptSource: "active" as const,
+      ...(options.maxBytes !== undefined && maxMessages > 0 && consumedStart > 0
+        ? {
+            olderOffset:
+              resolveTranscriptPageEnd(history.length, { beforeSeq: options.beforeSeq }) -
+              consumedStart,
+          }
+        : {}),
+      ...(omittedOversized ? { omittedOversized: true } : {}),
+      ...(options.captureReadWindow ? { readWindow: capture(rows, start) } : {}),
+      ...(changed ? { windowReset: true } : {}),
     };
   };
   const closedHistory = (row: SessionActorMemoryHistoryRow) => {
@@ -385,66 +356,8 @@ export function readSessionActorMemoryProjection(
     }
     case "recent":
       return recent(selection.options);
-    case "page": {
-      let options = selection.options;
-      const changed = change(options.expectedReadWindow);
-      if (changed) {
-        options = {
-          ...options,
-          captureReadWindow: true,
-          expectedReadWindow: undefined,
-          ...(changed.anchorSeq !== undefined && options.expectedReadWindow?.anchor
-            ? {
-                beforeSeq:
-                  options.beforeSeq === undefined
-                    ? undefined
-                    : options.beforeSeq + changed.anchorSeq - options.expectedReadWindow.anchor.seq,
-              }
-            : { beforeSeq: undefined, offset: 0 }),
-        };
-      }
-      const end = resolveTranscriptPageEnd(history.length, options);
-      if (options.recentAtHead && end === history.length) {
-        return {
-          ...recent({ ...options.recentAtHead, captureReadWindow: options.captureReadWindow }),
-          ...(changed ? { windowReset: true } : {}),
-        };
-      }
-      const maxMessages = resolveIntegerOption(options.maxMessages, 0, { min: 0 });
-      const requestedStart = Math.max(0, end - maxMessages);
-      const start =
-        options.maxBytes === undefined
-          ? requestedStart
-          : startByBytes(
-              history,
-              requestedStart,
-              end,
-              resolveIntegerOption(options.maxBytes, 1024 * 1024, { min: 1024 }),
-              maxMessages,
-              options.allowOversizedFirst ?? false,
-            );
-      const omittedOversized = maxMessages > 0 && end > 0 && start === end;
-      const consumedStart = omittedOversized ? end - 1 : start;
-      const rows = history.slice(start, end);
-      return {
-        messages: messages(rows, start),
-        totalMessages: history.length,
-        activeLeafEntryId: tree.leafId,
-        displaySource,
-        transcriptPath: window.hot.target.sessionKey,
-        transcriptSource: "active",
-        ...(options.maxBytes !== undefined && maxMessages > 0 && consumedStart > 0
-          ? {
-              olderOffset:
-                resolveTranscriptPageEnd(history.length, { beforeSeq: options.beforeSeq }) -
-                consumedStart,
-            }
-          : {}),
-        ...(omittedOversized ? { omittedOversized: true } : {}),
-        ...(options.captureReadWindow ? { readWindow: capture(rows, start) } : {}),
-        ...(changed ? { windowReset: true } : {}),
-      };
-    }
+    case "page":
+      return readPage(selection.options);
     case "by-id": {
       const row = find(selection.messageId);
       if (!row) {
@@ -508,9 +421,10 @@ export function readSessionActorMemoryProjection(
       const changed = change(options.expectedReadWindow);
       if (changed && (!row || !history.includes(row))) {
         return {
-          ...recent({
+          ...readPage({
+            offset: 0,
             maxMessages: options.maxMessages,
-            maxBytes: options.maxBytes,
+            maxBytes: Math.min(options.maxBytes ?? SOURCE_PAGE_MAX_BYTES, SOURCE_PAGE_MAX_BYTES),
             captureReadWindow: true,
           }),
           windowReset: true,
@@ -549,55 +463,44 @@ export function readSessionActorMemoryProjection(
         anchor = rows.length - 1;
       }
       const range = resolveHistoryAnchorPageRange(rows.length, anchor, options);
-      const start =
-        options.maxBytes === undefined
-          ? range.readStart
-          : startByBytes(
-              rows,
-              range.readStart,
-              range.endExclusive,
-              Math.max(1024, Math.floor(options.maxBytes)),
-              Infinity,
-              false,
-              2,
-            );
-      let selected = rows.slice(start, range.endExclusive);
-      let selectedStart = start;
-      if (options.maxBytes !== undefined) {
-        const limit = Math.max(1024, Math.floor(options.maxBytes));
-        let bytes = 2;
-        let index = selected.length;
-        while (index > 0) {
-          const candidate = selected[index - 1]!;
-          const size = jsonUtf8Bytes({
-            event: candidate.event,
-            eventSeq: candidate.rawSeq,
-            seq: start + index,
-            displayPosition: position(candidate),
-          });
-          const separator = index === selected.length ? 0 : 1;
-          if (bytes + size + separator > limit) {
-            break;
-          }
-          bytes += size + separator;
-          index--;
-        }
-        selectedStart += index;
-        selected = selected.slice(index);
-      }
+      const limit = Math.min(options.maxBytes ?? SOURCE_PAGE_MAX_BYTES, SOURCE_PAGE_MAX_BYTES);
+      const standInAboveBytes = resolveTranscriptStandInThresholdBytes(limit);
+      const { start, endExclusive } = boundHistoryAnchorPageRange(
+        range,
+        anchor,
+        Math.max(1024, Math.floor(limit)),
+        (index, remainingBytes) => {
+          const candidate = rows[index]!;
+          return candidate.serializedBytes > standInAboveBytes ||
+            options.maxBytes === undefined ||
+            candidate.serializedBytes > remainingBytes
+            ? memoryHistoryDisplayRowBytes(candidate, standInAboveBytes)
+            : jsonUtf8Bytes({
+                event: candidate.event,
+                eventSeq: candidate.rawSeq,
+                seq: index + 1,
+                displayPosition: position(candidate),
+              }) + 1;
+        },
+      );
+      const selected = rows.slice(start, endExclusive);
       return {
         found: true,
-        messages: messages(selected, selectedStart),
+        messages: messages(selected, start, standInAboveBytes),
         totalMessages: rows.length,
-        hasOverreadContext: range.hasOverreadContext,
-        offset: range.offset,
+        hasOverreadContext: range.hasOverreadContext && start === range.readStart,
+        offset: rows.length - endExclusive,
         displaySource,
         transcriptPath: window.hot.target.sessionKey,
-        ...(changed ? { windowReset: true, readWindow: capture(selected, selectedStart) } : {}),
+        ...(changed ? { windowReset: true } : {}),
+        ...(changed || options.captureReadWindow
+          ? { readWindow: rows === history ? capture(selected, start) : capture([], 0) }
+          : {}),
       };
     }
     case "source": {
       const options = selection.options;
+      const messageIds = options.messageIds && new Set(options.messageIds);
       if (options.cursor?.kind === "archive") {
         throw new Error("Memory sessions have no archive source");
       }
@@ -640,18 +543,25 @@ export function readSessionActorMemoryProjection(
       let bytes = 0;
       let consumed = 0;
       const activeSeqs = new Set(active.slice(0, count).map((row) => row.rawSeq));
+      let rawPosition = 0;
       while (cursor && consumed < SOURCE_PAGE_MAX_MESSAGES) {
+        if (cursor.kind === "off-path") {
+          while (
+            rawPosition < window.events.length &&
+            (window.events[rawPosition]!.rawSeq <= cursor.position ||
+              activeSeqs.has(window.events[rawPosition]!.rawSeq))
+          ) {
+            rawPosition++;
+          }
+        }
         const row =
           cursor.kind === "kept"
             ? navigation.keptMessages[cursor.position]
             : cursor.kind === "active"
               ? active[cursor.position < count ? cursor.position : -1]
-              : window.events.find(
-                  (candidate) =>
-                    candidate.rawSeq > cursor!.position &&
-                    candidate.rawSeq <= snapshot.indexedSeq &&
-                    !activeSeqs.has(candidate.rawSeq),
-                );
+              : (window.events[rawPosition]?.rawSeq ?? Infinity) <= snapshot.indexedSeq
+                ? window.events[rawPosition]
+                : undefined;
         if (!row) {
           cursor =
             cursor.kind === "kept"
@@ -660,6 +570,24 @@ export function readSessionActorMemoryProjection(
                 ? { ...cursor, kind: "off-path", position: -1 }
                 : undefined;
           continue;
+        }
+        if (messageIds) {
+          const event = isRecord(row.event) ? row.event : undefined;
+          const storedMessage = isRecord(event?.message) ? event.message : undefined;
+          const storedMeta = isRecord(storedMessage?.["__openclaw"])
+            ? storedMessage["__openclaw"]
+            : undefined;
+          const messageId = typeof event?.id === "string" ? event.id : storedMeta?.id;
+          if (typeof messageId !== "string" || !messageIds.has(messageId)) {
+            cursor = {
+              ...cursor,
+              position: cursor.kind === "off-path" ? row.rawSeq : cursor.position + 1,
+              messageSeq:
+                cursor.messageSeq +
+                (cursor.kind !== "off-path" && isVisibleTranscriptRecord(row.event) ? 1 : 0),
+            };
+            continue;
+          }
         }
         const size = Buffer.byteLength(row.eventJson) + 1;
         if (size > SOURCE_PAGE_MAX_BYTES) {

@@ -1,8 +1,8 @@
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
-import type { UserProfile as UserProfileListItem } from "../../packages/gateway-protocol/src/schema/users.js";
 import { createSqliteWorkerOperationAdmission } from "../infra/sqlite-worker-operation-admission.js";
 import {
   executeExistingOpenClawStateRead,
+  isArtifactPreservingStateRead,
   getActiveOpenClawStateDatabaseReadSnapshot,
 } from "./openclaw-state-db-readonly.js";
 import type { OpenClawStateDatabaseOptions } from "./openclaw-state-db.js";
@@ -23,9 +23,9 @@ import {
   readUserProfileVersion,
 } from "./user-profile-events.js";
 import {
-  getUserProfileDisplay,
   isUserProfileCatalogReady,
-  readUserProfileIdentity,
+  prepareUserProfileCatalog,
+  readResidentUserProfileIdentity,
 } from "./user-profile-list.js";
 import { UserProfileNotFoundError, UserProfileOwnerError } from "./user-profiles-schema.js";
 import type {
@@ -34,7 +34,6 @@ import type {
   UserChannelIdentityResult,
   UserChannelIdentitySelector,
   UserChannelIdentityWorkerOperations,
-  UserProfileAuthority,
 } from "./user-profiles.types.js";
 
 type IdentityOptions = Pick<OpenClawStateDatabaseOptions, "path" | "env">;
@@ -60,6 +59,17 @@ function unwrapIdentityResult<T>(result: UserChannelIdentityResult<T>, profileId
   }
   result satisfies never;
   throw new Error("Unsupported channel identity result");
+}
+
+export async function readCanonicalUserChannelIdentityProfileId(
+  identity: UserChannelIdentity,
+  options: IdentityOptions = {},
+): Promise<string | undefined> {
+  const reply = await executeExistingOpenClawStateRead(options, {
+    type: "userProfiles.channelIdentity.resolve",
+    identity: { ...identity },
+  });
+  return reply?.linked?.profileId;
 }
 
 export async function listCanonicalUserChannelIdentities(
@@ -99,6 +109,7 @@ async function changeIdentity(
       assertCurrent,
       createAdmission: (operation) => {
         let fence: ReturnType<typeof fenceUserProfileMutationAuthority> | undefined;
+        let notifyProfiles = false;
         const admission = createSqliteWorkerOperationAdmission((request, grant) => {
           if (
             (request.stage !== "transaction" && request.stage !== "commit") ||
@@ -120,18 +131,28 @@ async function changeIdentity(
           context.admission.assertCurrent();
           assertCurrent?.();
           if (request.stage === "commit" && captured.action !== "authorize") {
-            fence ??= fenceUserProfileMutationAuthority(context.admission, {
-              profiles: request.facts.profiles,
-              identities: [],
-              channels: request.facts.channels,
-            });
+            const { profiles, channels } = request.facts;
+            if (
+              !grant(() => {
+                notifyProfiles = profiles.length > 0 || channels.length > 0;
+                fence = fenceUserProfileMutationAuthority(context.admission, {
+                  profiles,
+                  identities: [],
+                  channels,
+                });
+              })
+            ) {
+              fence?.settle(true);
+              fence = undefined;
+            }
+          } else {
+            grant();
           }
-          grant();
         });
         void operation.settled.then((settlement) => {
           const committed = admission.committed;
           if (
-            captured.action !== "authorize" &&
+            notifyProfiles &&
             committed &&
             isRecord(committed.facts) &&
             committed.facts.kind === "channel-identity" &&
@@ -173,7 +194,6 @@ export async function publishCanonicalUserChannelPolicy(
   });
 }
 
-/** The existing policy publication fence qualifies this read without inventing a person link. */
 export async function prepareConfiguredCommandOwnerAuthority(
   owners: readonly (string | number)[] | undefined,
   options: IdentityOptions = {},
@@ -215,7 +235,6 @@ export async function authorizeCanonicalUserChannelIdentity(
   return result.reference;
 }
 
-/** Qualify worker-read facts against the same physical profile owner's mutation lifetime. */
 export async function prepareUserChannelIdentityAuthority(
   identity: UserChannelIdentitySelector,
   options: IdentityOptions = {},
@@ -250,7 +269,7 @@ export async function prepareUserChannelIdentityAuthority(
       return { linked: reply.linked, isCurrent };
     }
   }
-  throw new Error("Profile authority changed while preparing the channel request");
+  throw new Error("The profile snapshot could not settle. Retry the channel request");
 }
 
 export async function prepareUserProfileRoleAuthority(
@@ -260,22 +279,42 @@ export async function prepareUserProfileRoleAuthority(
   return prepareUserProfileAuthority(profileId, options, "authority", options.includeProfile);
 }
 
-/** Reuse retained canonical role facts; standalone callers read existing storage off-thread. */
 export async function prepareUserProfileRolePolicyAuthority(
   profileId: string,
   options: IdentityOptions = {},
 ) {
   return prepareUserProfileAuthorityRead(profileId, options, "authority", async (context) => {
     const source = { path: context.admission.databasePath };
-    if (isUserProfileCatalogReady(source)) {
-      const profile = readUserProfileIdentity(profileId, source);
+    if (isUserProfileCatalogReady(source.path)) {
+      const profile = readResidentUserProfileIdentity(profileId, source);
       return (
         profile && {
           profileId: profile.profileId,
           role: profile.role,
           githubLogin: profile.githubLogin ?? null,
+          ...(profile.openclawIdAccountIds
+            ? { openclawIdAccountIds: profile.openclawIdAccountIds }
+            : {}),
         }
       );
+    }
+    if (isArtifactPreservingStateRead("shared", source.path)) {
+      const catalog = await prepareUserProfileCatalog({ ...options, path: source.path });
+      try {
+        const profile = catalog.readCurrentAuthority(profileId);
+        return (
+          profile && {
+            profileId: profile.profileId,
+            role: profile.role,
+            githubLogin: profile.githubLogin ?? null,
+            ...(profile.openclawIdAccountIds
+              ? { openclawIdAccountIds: profile.openclawIdAccountIds }
+              : {}),
+          }
+        );
+      } finally {
+        catalog.release();
+      }
     }
     return runOpenClawStateWorkerOperation(
       context,
@@ -304,35 +343,16 @@ async function prepareUserProfileAuthority(
     profileId,
     options,
     dependency,
-    async (
-      context,
-    ): Promise<(UserProfileAuthority & { listItem?: UserProfileListItem }) | undefined> => {
-      const source = { path: context.admission.databasePath };
-      if (!includeProfile && isUserProfileCatalogReady(source)) {
-        const profile = readUserProfileIdentity(profileId, source);
-        return (
-          profile && {
-            ...profile,
-            aliases: [
-              profile.profileId,
-              ...[...profile.aliases].filter((id) => id !== profile.profileId).toSorted(),
-            ],
-            display: getUserProfileDisplay(profile.profileId, source),
-          }
-        );
+    async (context) => {
+      const catalog = await prepareUserProfileCatalog({
+        ...options,
+        path: context.admission.databasePath,
+      });
+      try {
+        return catalog.readCurrentAuthority(profileId, includeProfile);
+      } finally {
+        catalog.release();
       }
-      const reply = await executeExistingOpenClawStateRead(
-        { path: context.admission.databasePath, env: context.environment },
-        {
-          type: "userProfiles.authority.resolve",
-          profileId,
-          ...(includeProfile ? { includeProfile } : {}),
-        },
-      );
-      if (!reply) {
-        return undefined;
-      }
-      return reply.profile;
     },
     includeProfile,
   );
@@ -374,5 +394,5 @@ async function prepareUserProfileAuthorityRead<Profile extends { profileId: stri
       };
     }
   }
-  throw new Error("Profile authority changed while preparing the administrative request");
+  throw new Error("The profile snapshot could not settle. Retry the administrative request");
 }

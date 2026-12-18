@@ -8,11 +8,9 @@ import {
   prepareOptionalSubagentSessionListReadCache,
 } from "../agents/subagents/registry/subagent-registry-state.js";
 import { getRuntimeConfig } from "../config/io.js";
+import { resolveSessionStorePathCore } from "../config/sessions/paths.js";
 import { readSessionEntryReadOnlyInWorker } from "../config/sessions/session-entry-read-runtime.js";
-import {
-  captureIncognitoSessionSource,
-  captureIncognitoSessionTopology,
-} from "../config/sessions/session-incognito-binding.js";
+import { captureSessionEntryMetadataRead } from "../config/sessions/session-entry-source-authority.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { normalizeAgentId, parseAgentSessionKey } from "../routing/session-key.js";
 import { getAsyncWorkSignal } from "../shared/async-work-scope.js";
@@ -20,14 +18,12 @@ import { isIncognitoSessionKey } from "../shared/incognito-session-key.js";
 import { OPERATOR_APPROVAL_MAX_AUDIENCE_SESSION_KEYS } from "./operator-approval-store.js";
 import { resolveSessionStoreAgentId, resolveSessionStoreKey } from "./session-store-key.js";
 
-/** Resolves the source session and its operator-visible ancestor audience. */
 async function resolveApprovalSessionAudience(
   cfg: OpenClawConfig,
   persisted: boolean,
   source: string,
   sourceAgentId?: string | null,
-  binding?: ReturnType<typeof captureIncognitoSessionSource>,
-  topology?: ReturnType<typeof captureIncognitoSessionTopology>,
+  sourceMemory?: ReturnType<typeof captureSessionEntryMetadataRead>,
 ): Promise<string[]> {
   const canonicalize = (sessionKey: string | null | undefined, relativeToSessionKey?: string) => {
     const raw = sessionKey?.trim();
@@ -76,8 +72,6 @@ async function resolveApprovalSessionAudience(
       .map((parent) => canonicalize(parent, sessionKey))
       .filter((candidate): candidate is string => Boolean(candidate));
     if (registryParents.length > 0) {
-      // Current registry ownership supersedes session metadata, whose spawnedBy
-      // link can remain stale after steering or restart.
       for (const parentSessionKey of registryParents) {
         enqueue(parentSessionKey);
       }
@@ -88,18 +82,19 @@ async function resolveApprovalSessionAudience(
       parsed?.rest.toLowerCase() === "global"
         ? { agentId: normalizeAgentId(parsed.agentId), sessionKey: "global" }
         : { agentId: resolveSessionStoreAgentId(cfg, sessionKey), sessionKey };
-    const storedLineage =
-      binding && isIncognitoSessionKey(sessionKey)
-        ? "kind" in binding
-          ? (binding.assertCurrent(), undefined)
-          : topology?.entries
-              .find((candidate) => candidate.agentId === target.agentId)
-              ?.facts.readSharing(sessionKey)?.entry
-        : await readSessionEntryReadOnlyInWorker({
-            ...target,
-            clone: false,
-            hydrateSkillPromptRefs: false,
-          });
+    const memory = isIncognitoSessionKey(sessionKey)
+      ? sessionKey === sourceSessionKey
+        ? sourceMemory
+        : captureSessionEntryMetadataRead(target, () => getAsyncWorkSignal()?.throwIfAborted())
+      : undefined;
+    const storedLineage = memory
+      ? memory.readCurrent()
+      : await readSessionEntryReadOnlyInWorker({
+          ...target,
+          storePath: resolveSessionStorePathCore(cfg.session?.store, { agentId: target.agentId }),
+          clone: false,
+          hydrateSkillPromptRefs: false,
+        });
     const parentSessionKey = storedLineage?.parentSessionKey?.trim()
       ? storedLineage.parentSessionKey
       : storedLineage?.spawnedBy;
@@ -108,51 +103,46 @@ async function resolveApprovalSessionAudience(
   return pending;
 }
 
-/** Canonicalize one source key against config: agent scoping, main-key aliases, global sentinel. */
 function canonicalizeApprovalSourceStreamKey(
   cfg: OpenClawConfig,
   sessionKey: string,
   sourceAgentId?: string | null,
 ): string {
   const ownerAgentId = normalizeAgentId(sourceAgentId ?? resolveDefaultAgentId(cfg));
-  // Unscoped source aliases (e.g. "child", "main") must resolve against the
-  // raising agent's store, not the default agent's, or multi-agent audiences
-  // route to the wrong session streams.
   const lowered = sessionKey.trim().toLowerCase();
   const scoped =
     parseAgentSessionKey(sessionKey) || lowered === "global" || lowered === "unknown"
       ? sessionKey
       : `agent:${ownerAgentId}:${sessionKey}`;
   const canonical = resolveSessionStoreKey({ cfg, sessionKey: scoped });
-  // Storage uses the bare global sentinel, while live session streams are
-  // agent-scoped so one agent cannot receive another's global events.
   return resolveApprovalSourceStreamKey(canonical, ownerAgentId);
 }
 
-/** Preserves source routing when lineage is unavailable, after read preparation settles. */
 export async function resolveApprovalSessionAudienceWithFallback(
   sourceSessionKey: string,
   sourceAgentId?: string | null,
 ): Promise<string[]> {
-  const binding = captureIncognitoSessionSource({
-    sessionKey: sourceSessionKey,
-    ...(sourceAgentId ? { agentId: sourceAgentId } : {}),
-  });
-  const claim =
-    binding && !("kind" in binding)
-      ? binding.actor.sessions.captureCurrent(sourceSessionKey)
-      : undefined;
-  const topology = binding && !("kind" in binding) ? captureIncognitoSessionTopology() : undefined;
+  const memory = captureSessionEntryMetadataRead(
+    {
+      sessionKey: sourceSessionKey,
+      ...(sourceAgentId ? { agentId: sourceAgentId } : {}),
+    },
+    () => getAsyncWorkSignal()?.throwIfAborted(),
+  );
+  const initial = memory?.readCurrent();
   let persisted: boolean;
   do {
     persisted = await prepareOptionalSubagentSessionListReadCache();
     getAsyncWorkSignal()?.throwIfAborted();
   } while (persisted && !getSubagentSessionListReadSnapshotIdentity());
-  binding?.admissionSignal?.throwIfAborted();
-  claim?.assertCurrent();
-  topology?.assertCurrent();
-  if (binding && "kind" in binding) {
-    binding.assertCurrent();
+  if (memory) {
+    const current = memory.readCurrent();
+    if (
+      current?.sessionId !== initial?.sessionId ||
+      current?.lifecycleRevision !== initial?.lifecycleRevision
+    ) {
+      throw new Error("Approval source session changed during preparation");
+    }
   }
   try {
     return await resolveApprovalSessionAudience(
@@ -160,8 +150,7 @@ export async function resolveApprovalSessionAudienceWithFallback(
       persisted,
       sourceSessionKey,
       sourceAgentId,
-      binding,
-      topology,
+      memory,
     );
   } catch {
     return [resolveApprovalFallbackAudienceSessionKey(sourceSessionKey, sourceAgentId)];
@@ -179,17 +168,12 @@ function resolveApprovalFallbackAudienceSessionKey(
   }
 }
 
-/** Best-effort stream key used when lineage lookup is unavailable. */
 export function resolveApprovalSourceStreamKey(
   sourceSessionKey: string,
   sourceAgentId?: string | null,
 ): string {
   const normalizedSessionKey = sourceSessionKey.trim();
   const lowered = normalizedSessionKey.toLowerCase();
-  // Subscribers only know agent-scoped stream keys, so raw fallback inputs
-  // (bare "global", "main", unscoped child aliases) must scope to the raising
-  // agent or the persisted audience is unreachable exactly when lineage
-  // lookup already failed. "unknown" has no stream and stays bare.
   if (!sourceAgentId || lowered === "unknown" || parseAgentSessionKey(normalizedSessionKey)) {
     return normalizedSessionKey;
   }

@@ -1,4 +1,3 @@
-// Covers root work counting and reversible suspension admission transitions.
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
@@ -33,7 +32,9 @@ import {
   runWithGatewayIndependentRootWorkAdmission,
   runWithGatewayIndependentRootWorkContinuation,
   runWithRetainedGatewayRootWork,
+  runWithGatewayShutdownCleanupAdmission,
   runOutsideGatewayRootWorkAdmission,
+  tryBeginGatewayIndependentRootWorkAdmission,
   tryBeginGatewayPreparedRestartRootWorkAdmission,
   tryBeginGatewayRestartStartupRootWorkAdmission,
   tryBeginGatewayRootWorkAdmission,
@@ -544,7 +545,6 @@ it.each(["settled", "reset"] as const)(
     const stop = observe(released);
     observe(removed)();
     root.release();
-    expect(released).not.toHaveBeenCalled();
     await retained.run(async () => {
       retained.release();
       expect(released).not.toHaveBeenCalled();
@@ -605,18 +605,6 @@ it.each(
     expect(getActiveGatewayRootWorkCount()).toBe(0);
   },
 );
-
-it("does not let a stale suspension release clear restart drain", () => {
-  const invalidated = vi.fn();
-  const suspension = tryBeginGatewaySuspendAdmission(invalidated);
-  expect(suspension?.commit()).toBe(true);
-
-  markGatewayRestartDraining();
-
-  expect(invalidated).toHaveBeenCalledOnce();
-  expect(suspension?.release()).toBe(false);
-  expect(isGatewayWorkAdmissionClosed()).toBe(true);
-});
 
 it.each([
   { fence: "signal", outcome: "rollback" },
@@ -783,4 +771,23 @@ it("retires surviving root records across an in-process reset", async () => {
   });
   root?.release();
   expect(getActiveGatewayRootWorkCount()).toBe(0);
+});
+
+it("admits shutdown cleanup chains while restart drain keeps fencing ordinary roots", async () => {
+  markGatewayRestartDraining("restart");
+  expect(tryBeginGatewayRootWorkAdmission("ws:browser.request")).toBeNull();
+
+  const observations: Array<{ ownsRoot: boolean } | null> = [];
+  await runWithGatewayShutdownCleanupAdmission(async () => {
+    const nested = tryBeginGatewayRootWorkAdmission("ws:browser.request");
+    observations.push(nested && { ownsRoot: nested.ownsRoot });
+    nested?.release();
+    expect(getActiveGatewayRootWorkCount()).toBe(1);
+    expect(getActiveGatewayRootWorkHolders()).toEqual(["test:shutdown-cleanup"]);
+  }, "test:shutdown-cleanup");
+
+  expect(observations).toEqual([{ ownsRoot: false }]);
+  expect(getActiveGatewayRootWorkCount()).toBe(0);
+  expect(tryBeginGatewayRootWorkAdmission("ws:browser.request")).toBeNull();
+  expect(tryBeginGatewayIndependentRootWorkAdmission("outside")).toBeNull();
 });

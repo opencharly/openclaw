@@ -3,7 +3,6 @@ import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import { readSessionTranscriptBoundedMessageTailPageFromProjection } from "../config/sessions/session-accessor.sqlite-active-events-read.js";
 import { resolveVisibleHistoryEventCount } from "../config/sessions/session-accessor.sqlite-history-projection.js";
 import {
-  readTranscriptDisplayDeltaFromProjection,
   readRecentSessionTranscriptHistoryEventsFromProjection,
   readSessionTranscriptHistoryEventByIdFromProjection,
   readSessionTranscriptHistoryEventLookupFromProjection,
@@ -15,6 +14,7 @@ import type {
   CurrentTranscriptProjection,
   SessionTranscriptMessageEvent,
 } from "../config/sessions/session-accessor.sqlite-projection-read.js";
+import { readTranscriptDisplayDeltaFromProjection } from "../config/sessions/session-accessor.sqlite-raw-delta-read.js";
 import {
   iterateVisibleMessageRange,
   resolveVisibleMessagePositions,
@@ -22,7 +22,10 @@ import {
 import { SessionTranscriptStorageUnavailableError } from "../config/sessions/session-transcript-projection-error.js";
 import { readRecentTranscriptConversationText } from "../config/sessions/transcript-recent-text.js";
 import { jsonUtf8Bytes } from "../infra/json-utf8-bytes.js";
-import type { TranscriptAnchorPageOptions } from "../sessions/transcript-anchor-page.js";
+import {
+  boundHistoryAnchorPageRange,
+  type TranscriptAnchorPageOptions,
+} from "../sessions/transcript-anchor-page.js";
 import type { TranscriptReadWindowOptions } from "../sessions/transcript-read-window.js";
 import {
   createChatHistoryRecoveryProjection,
@@ -93,24 +96,19 @@ function projectSqliteHistoryEvents(entries: readonly SessionTranscriptMessageEv
 
 function capAnchorEventsByBytes(
   events: SessionTranscriptMessageEvent[],
-  maxBytes: number | undefined,
+  options: TranscriptAnchorPageOptions,
 ): SessionTranscriptMessageEvent[] {
-  if (maxBytes === undefined) {
+  if (options.maxBytes === undefined) {
     return events;
   }
-  const limit = Math.max(1_024, Math.floor(maxBytes));
-  let bytes = 2;
-  let start = events.length;
-  while (start > 0) {
-    const eventBytes = jsonUtf8Bytes(events[start - 1]);
-    const separatorBytes = start === events.length ? 0 : 1;
-    if (bytes + separatorBytes + eventBytes > limit) {
-      break;
-    }
-    bytes += separatorBytes + eventBytes;
-    start -= 1;
-  }
-  return events.slice(start);
+  const anchor = events.findIndex(({ event }) => asOptionalRecord(event)?.id === options.messageId);
+  const range = boundHistoryAnchorPageRange(
+    { readStart: 0, endExclusive: events.length, hasOverreadContext: false, offset: 0 },
+    anchor >= 0 ? anchor : options.direction === "newer" ? 0 : events.length - 1,
+    Math.max(1_024, Math.floor(options.maxBytes)),
+    (index) => jsonUtf8Bytes(events[index]) + 1,
+  );
+  return events.slice(range.start, range.endExclusive);
 }
 
 function readRecentSqliteMessageRecords(
@@ -142,15 +140,12 @@ function filterSessionMessagesMatchingId(messages: unknown[], messageId: string)
   );
 }
 
-/** Select and format one admitted projection; acquisition and archive fallback stay outside. */
-export function selectSessionTranscriptProjection<
-  Selection extends SessionTranscriptProjectionSelection,
->(
+function selectSessionTranscriptProjection<Selection extends SessionTranscriptProjectionSelection>(
   projection: CurrentTranscriptProjection,
   selection: Selection,
   sessionFile?: string,
 ): SessionTranscriptProjectionSelectionResults[Selection["kind"]];
-export function selectSessionTranscriptProjection(
+function selectSessionTranscriptProjection(
   projection: CurrentTranscriptProjection,
   selection: SessionTranscriptProjectionSelection,
   sessionFile?: string,
@@ -207,16 +202,15 @@ export function selectSessionTranscriptProjection(
           transcriptPath: sessionFile,
         };
       }
+      const events = capAnchorEventsByBytes(page.events, selection.options);
       return {
         found: true,
         ...(page.windowReset ? { windowReset: true } : {}),
         ...(page.readWindow ? { readWindow: page.readWindow } : {}),
         displaySource: page.displaySource,
-        hasOverreadContext: page.hasOverreadContext,
-        messages: capAnchorEventsByBytes(page.events, selection.options.maxBytes)
-          .map(sqliteMessageEventWithSeq)
-          .filter((message) => message !== undefined),
-        offset: page.offset,
+        hasOverreadContext: page.hasOverreadContext && events[0] === page.events[0],
+        messages: events.map(sqliteMessageEventWithSeq).filter((message) => message !== undefined),
+        offset: events.length ? page.totalMessages - events.at(-1)!.seq : page.offset,
         totalMessages: page.totalMessages,
         transcriptPath: sessionFile,
       };
@@ -284,23 +278,28 @@ export function selectSessionTranscriptProjection(
   throw new Error("Unsupported transcript history selection");
 }
 
+type VisitProjectionMessage = (
+  message: unknown,
+  seq: number,
+  entry?: Parameters<typeof sqliteMessageEventWithSeq>[0],
+) => void;
+
 function visitProjectionMessages(
   projection: CurrentTranscriptProjection,
-  visit: (message: unknown, seq: number) => void,
+  visit: VisitProjectionMessage,
 ): number {
   let count = 0;
   const visible = resolveVisibleMessagePositions(projection);
   for (const entry of iterateVisibleMessageRange(projection, 0, visible.total)) {
     const message = asOptionalRecord(entry.event)?.message;
     if (message !== undefined) {
-      visit(message, entry.seq);
+      visit(message, entry.seq, entry);
       count += 1;
     }
   }
   return count;
 }
 
-/** Apply display visibility to an exact read without reacquiring its archive generation. */
 export async function filterSessionMessageHistoryVisibility(
   selected: ReadSessionMessageByIdResult,
   scope: SessionTranscriptReadScope,
@@ -330,7 +329,6 @@ export async function filterSessionMessageHistoryVisibility(
     };
   }
   if (isPendingAssistantError(result.message)) {
-    // Recovery needs later turn context; keep those bounded indexed reads in this worker.
     const archive = historyContext?.transcriptPath
       ? new ArchivedTranscriptReader({
           exactArchivePath: historyContext.transcriptPath,
@@ -360,10 +358,10 @@ export async function filterSessionMessageHistoryVisibility(
       maxBytes: MAX_PAYLOAD_BYTES,
       sessionStartedAt: visibility.sessionStartedAt,
     });
-    // The scanner may stop at a user boundary before appending its final chunk.
     const projected = projectChatDisplayMessagesWithState([result.message, ...context], {
       maxChars: MAX_PAYLOAD_BYTES,
       subagentCoordination: readers.subagentCoordination,
+      resolveCronJobName: () => undefined,
     });
     const projectedMessage = projected.messages.find(
       (message) => readChatHistoryMessageId(message) === messageId,
@@ -373,14 +371,27 @@ export async function filterSessionMessageHistoryVisibility(
     }
     return { ...result, message: projectedMessage };
   }
+  if (visibility.requireVisible) {
+    const projected = projectChatDisplayMessagesWithState([result.message], {
+      maxChars: MAX_PAYLOAD_BYTES,
+      includeCommentaryFallbacks: true,
+      subagentCoordination: readers.subagentCoordination,
+      resolveCronJobName: () => undefined,
+    });
+    const message = projected.messages.find(
+      (entry) => readChatHistoryMessageId(entry) === messageId,
+    );
+    return message
+      ? { ...result, message }
+      : { found: false, oversized: false, historyHidden: true };
+  }
   return result;
 }
 
-/** Share pagination and archive policy while the caller owns acquisition and restoration. */
 export function createSessionTranscriptReader(access: SessionTranscriptReadAccess) {
   async function visitSessionMessagesAsync(
     scope: SessionTranscriptReadScope,
-    visit: (message: unknown, seq: number) => void,
+    visit: VisitProjectionMessage,
   ): Promise<number> {
     const target = await access.resolveTarget(scope);
     return access.readSnapshot(target, (projection) => visitProjectionMessages(projection, visit));
@@ -412,8 +423,6 @@ export function createSessionTranscriptReader(access: SessionTranscriptReadAcces
         options,
       );
     } catch (error) {
-      // Count and exact-ID reads retain their existing missing-store result.
-      // History reads suppress the error only to try a reset archive.
       if (
         error instanceof SessionTranscriptStorageUnavailableError &&
         error.reason === "database-missing" &&
@@ -488,7 +497,6 @@ export function createSessionTranscriptReader(access: SessionTranscriptReadAcces
     );
   }
 
-  /** Read exact membership with current visibility and empty-only archive fallback. */
   async function readSessionMessagesMatchingIdAsync(
     scope: SessionTranscriptReadScope,
     messageId: string,
@@ -533,7 +541,6 @@ export function createSessionTranscriptReader(access: SessionTranscriptReadAcces
     (scope, options) => readMessagePage(scope, { kind: "recent", options });
   const readSessionMessagesPageWithStatsAsync: SessionTranscriptReader["readSessionMessagesPageWithStatsAsync"] =
     (scope, options) => readMessagePage(scope, { kind: "page", options });
-  /** Reads one message-id-anchored page from a single transcript snapshot. */
   async function readSessionMessagesAroundIdWithStatsAsync(
     scope: SessionTranscriptReadScope,
     opts: TranscriptAnchorPageOptions & SessionTranscriptReadOptions,

@@ -1,10 +1,10 @@
-import type { DatabaseSync } from "node:sqlite";
 import {
   asDateTimestampMs,
   isFutureDateTimestampMs,
 } from "@openclaw/normalization-core/number-coercion";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { isPluginOwnedBindingMetadata } from "../../plugins/conversation-binding-metadata.js";
+import { groupPluginRecords as groupRecords } from "../../plugins/record-groups.js";
 import type { DB as OpenClawStateKyselyDatabase } from "../../state/openclaw-state-db.generated.js";
 import { registerNodeSqliteDisposeCallback } from "../kysely-sync-cache-state.js";
 import {
@@ -14,6 +14,8 @@ import {
   encodeSqliteStringSet,
   sqliteStringSetEntries,
 } from "../kysely-sync.js";
+import type { EngineConnection } from "../sql-connection.js";
+import { sqlPublicationAnchor } from "../sql-connection.js";
 import {
   getSqliteReadOperationRevision,
   type SqliteReadOperationRevision,
@@ -43,7 +45,7 @@ type CurrentConversationBindingRow = Pick<
 
 const MAX_RETAINED_BINDING_SELECTION = 128;
 const retainedSelections = new WeakMap<
-  DatabaseSync,
+  EngineConnection,
   {
     revision: SqliteReadOperationRevision;
     conversations: string;
@@ -75,13 +77,12 @@ function currentConversationBindingRow(
   };
 }
 
-function createCurrentConversationBindingQueries(db: DatabaseSync) {
+function createCurrentConversationBindingQueries(db: EngineConnection) {
   const bindingDb = getNodeSqliteKysely<CurrentConversationBindingDatabase>(db);
   const select = bindingDb
     .selectFrom("current_conversation_bindings")
     .select(["binding_key", "binding_id", "target_session_key", "record_json"]);
   function lists(genericOnly: boolean) {
-    // Generic lookups must not load or decode rows belonging to account-owned adapters.
     const query = genericOnly
       ? select.where("binding_id", "like", `${CURRENT_BINDINGS_ID_PREFIX}%`)
       : select;
@@ -98,7 +99,10 @@ function createCurrentConversationBindingQueries(db: DatabaseSync) {
           .where((eb) =>
             eb.or([
               eb(
-                parameter((params) => params.scope?.channel ?? null),
+                eb.cast(
+                  parameter((params) => params.scope?.channel ?? null),
+                  "text",
+                ),
                 "is",
                 null,
               ),
@@ -173,14 +177,14 @@ function createCurrentConversationBindingQueries(db: DatabaseSync) {
                   .end(),
               );
             return [
-              eb.cast<number>(eb("field.key", "/", 4), "integer").as("request_index"),
+              eb.cast<number>(eb("field.key", "/", eb.lit(4)), "integer").as("request_index"),
               component(0).as("binding_key"),
               component(1).as("channel"),
               component(2).as("account_id"),
               component(3).as("conversation_id"),
             ];
           })
-          .groupBy((eb) => eb.cast<number>(eb("field.key", "/", 4), "integer")),
+          .groupBy((eb) => eb.cast<number>(eb("field.key", "/", eb.lit(4)), "integer")),
       );
       const columns = [
         "requested.request_index",
@@ -262,7 +266,6 @@ function createCurrentConversationBindingQueries(db: DatabaseSync) {
   };
 }
 
-// Cache SQL templates per handle; native statements and their invalidation remain executor-owned.
 const getCurrentConversationBindingQueries = createSqliteQueryCache(
   createCurrentConversationBindingQueries,
 );
@@ -315,7 +318,7 @@ function bindingRowToRecord(row: { record_json: string }): SessionBindingRecord 
 }
 
 function readCurrentConversationBindingRows(
-  db: DatabaseSync,
+  db: EngineConnection,
   conversations: readonly ConversationRef[],
 ): Array<CurrentConversationBindingRow | undefined> {
   if (conversations.length === 0) {
@@ -354,11 +357,9 @@ function readCurrentConversationBindingRows(
     }
   }
   const rows = conversations.map((_, index) => selected.get(index));
-  // Each phase still admits a fresh revision. Retain only row bytes, so expiry and
-  // consumer metadata mutations cannot turn an earlier selection into authority.
   if (revision && selectionKey && getSqliteReadOperationRevision(db) === revision) {
     if (!retained) {
-      const unregister = registerNodeSqliteDisposeCallback(db, () => {
+      const unregister = registerNodeSqliteDisposeCallback(sqlPublicationAnchor(db), () => {
         retainedSelections.delete(db);
         unregister();
       });
@@ -369,9 +370,9 @@ function readCurrentConversationBindingRows(
 }
 
 export function updateCurrentConversationBindingRecordInDatabase(
-  db: DatabaseSync,
+  db: EngineConnection,
   ref: ConversationRef,
-  update: (current: SessionBindingRecord | null) => SessionBindingRecord | null,
+  update: (current: SessionBindingRecord | null) => SessionBindingRecord | null | undefined,
 ): { previous: SessionBindingRecord | null; current: SessionBindingRecord | null } {
   const conversation = normalizeConversationRef(ref);
   const bindingKey = buildConversationKey(conversation);
@@ -379,6 +380,9 @@ export function updateCurrentConversationBindingRecordInDatabase(
   const existing = existingRow ? bindingRowToRecord(existingRow) : null;
   const previous = existing && !isBindingExpired(existing) ? existing : null;
   const current = update(previous);
+  if (current === undefined) {
+    return { previous, current: previous };
+  }
   if (!current) {
     if (existingRow) {
       getCurrentConversationBindingQueries(db).remove(existingRow.binding_key);
@@ -422,7 +426,7 @@ export function updateCurrentConversationBindingRecordInDatabase(
 }
 
 export function inspectCurrentConversationBindingRecordsInDatabase(
-  db: DatabaseSync,
+  db: EngineConnection,
   conversations: readonly ConversationRef[],
   now = Date.now(),
 ): Array<SessionBindingRecord | null> {
@@ -433,23 +437,15 @@ export function inspectCurrentConversationBindingRecordsInDatabase(
 }
 
 export function inspectCurrentConversationBindingRecordInDatabase(
-  db: DatabaseSync,
+  db: EngineConnection,
   conversation: ConversationRef,
   now = Date.now(),
 ): SessionBindingRecord | null {
   return inspectCurrentConversationBindingRecordsInDatabase(db, [conversation], now)[0] ?? null;
 }
 
-/** One statement selects higher-priority absences and fallback rows from the same snapshot. */
-export function readCurrentConversationBindingSelectionInDatabase(
-  db: DatabaseSync,
-  conversations: readonly ConversationRef[],
-): Array<SessionBindingRecord | null> {
-  return inspectCurrentConversationBindingRecordsInDatabase(db, conversations);
-}
-
 export function readCurrentConversationBindingResolutionInDatabase(
-  db: DatabaseSync,
+  db: EngineConnection,
   conversation: ConversationRef,
 ): { record: SessionBindingRecord | null; repair: boolean } {
   const row = readCurrentConversationBindingRows(db, [conversation])[0];
@@ -468,7 +464,7 @@ export function readCurrentConversationBindingResolutionInDatabase(
 }
 
 function listCurrentConversationBindingRowsBySession(
-  db: DatabaseSync,
+  db: EngineConnection,
   targetSessionKey: string,
   scope?: CurrentConversationBindingScope,
   genericOnly = !scope,
@@ -485,9 +481,8 @@ function listCurrentConversationBindingRowsBySession(
   return list.bySession(targetSessionKey).rows;
 }
 
-/** Warm listings avoid writer admission unless an expired record requires the existing repair. */
 export function readCurrentConversationBindingListInDatabase(
-  db: DatabaseSync,
+  db: EngineConnection,
   targetSessionKey: string,
   scope?: CurrentConversationBindingScope,
 ): { records: SessionBindingRecord[]; requiresPrune: boolean } {
@@ -497,9 +492,8 @@ export function readCurrentConversationBindingListInDatabase(
   return { records, requiresPrune: records.some((record) => isBindingExpired(record)) };
 }
 
-/** Read every requested target from one SQLite statement, preserving request order and duplicates. */
 export function readCurrentConversationBindingListsInDatabase(
-  db: DatabaseSync,
+  db: EngineConnection,
   targetSessionKeys: readonly string[],
   scope?: CurrentConversationBindingScope,
 ): Array<{ records: SessionBindingRecord[]; requiresPrune: boolean }> {
@@ -514,15 +508,7 @@ export function readCurrentConversationBindingListsInDatabase(
     targetSessionKeys,
     scope: normalizedScope,
   }).rows;
-  const bySession = new Map<string, CurrentConversationBindingRow[]>();
-  for (const row of rows) {
-    let group = bySession.get(row.target_session_key);
-    if (!group) {
-      group = [];
-      bySession.set(row.target_session_key, group);
-    }
-    group.push(row);
-  }
+  const bySession = groupRecords(rows, (row) => row.target_session_key);
   return targetSessionKeys.map((key) => {
     const records = (bySession.get(key) ?? [])
       .map(bindingRowToRecord)
@@ -531,9 +517,8 @@ export function readCurrentConversationBindingListsInDatabase(
   });
 }
 
-/** Reread after writer admission; malformed rows keep the same expiry-triggered repair contract. */
 export function pruneCurrentConversationBindingListInTransaction(
-  db: DatabaseSync,
+  db: EngineConnection,
   targetSessionKey: string,
   scope?: CurrentConversationBindingScope,
 ): SessionBindingRecord[] {
@@ -553,9 +538,8 @@ export function pruneCurrentConversationBindingListInTransaction(
   return active;
 }
 
-/** Same-target refreshes preserve committed metadata; target replacements do not inherit it. */
 export function bindCurrentConversationInDatabase(
-  db: DatabaseSync,
+  db: EngineConnection,
   input: CurrentConversationBindingBind,
   admit?: (requiresAgentId: boolean) => void,
 ) {
@@ -579,7 +563,6 @@ export function applyCurrentConversationBindingBind(
       ? current
       : undefined;
   const metadata = { ...previous?.metadata, ...record.metadata };
-  // JSON capture omits undefined values, but those own keys still clear an older value.
   for (const key of input.metadataKeys ?? []) {
     metadata[key] = record.metadata?.[key];
   }
@@ -608,7 +591,7 @@ export function applyCurrentConversationBindingBind(
 }
 
 export function removeCurrentConversationBindingsInDatabase(
-  db: DatabaseSync,
+  db: EngineConnection,
   input: CurrentConversationBindingRemove,
 ): SessionBindingRecord[] {
   if ("conversation" in input) {
@@ -617,7 +600,11 @@ export function removeCurrentConversationBindingsInDatabase(
       input.conversation,
       (latest) => {
         assertExpectedCurrentBinding(latest, input.expected);
-        return !input.bindingId || latest?.bindingId === input.bindingId ? null : latest;
+        return !input.bindingId || latest?.bindingId === input.bindingId
+          ? null
+          : latest
+            ? undefined
+            : null;
       },
     );
     return previous && !current ? [previous] : [];

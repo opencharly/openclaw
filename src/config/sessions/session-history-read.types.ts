@@ -1,5 +1,7 @@
 import type { AgentMessage } from "@openclaw/agent-core";
+import type { SessionForkTurn } from "../../agents/session-fork-requester.js";
 import type { UserTurnTranscriptAdmissionReceipt } from "../../sessions/user-turn-transcript.types.js";
+import type { ConversationRecord } from "./conversation-registry.types.js";
 import type {
   SessionTranscriptBoundedActiveContext,
   SessionTranscriptContextVersion,
@@ -11,6 +13,7 @@ import type {
 } from "./session-accessor.types.js";
 import type { SessionTranscriptAnchorFacts } from "./session-transcript-anchor-read.types.js";
 import type { SessionTranscriptWatermark } from "./session-transcript-context-version.types.js";
+import type { InternalSessionEntry } from "./types.js";
 
 export type { SessionTranscriptWatermark } from "./session-transcript-context-version.types.js";
 
@@ -27,6 +30,7 @@ export type SessionPreviewItem = {
 export type SessionBranchSummarySnapshot = SessionTranscriptWatermark & {
   branches: SessionBranchSummary[];
   appendSafe?: boolean;
+  source?: { sessionId: string; databaseIdentity: string };
 };
 
 export type SessionBranchSummaryReadResult =
@@ -36,13 +40,30 @@ export type SessionBranchSummaryReadResult =
 export type SessionModelContextLimits = {
   maxBytes: number;
   maxEvents: number;
-  /** Detached model views may omit result bodies; evidence and fork readers remain strict. */
   toolResultOverflow?: "omit";
 };
+
+export type SessionTranscriptContextSelection =
+  | { maxBytes: number; maxEvents: number }
+  | { compaction: true };
 
 export type SessionTranscriptModelContext = {
   events: TranscriptEvent[];
   version?: SessionTranscriptContextVersion;
+  forkFacts?: SessionModelContextForkFacts;
+};
+
+export type SessionModelContextForkRead = "latest-message" | "turn" | "token-pressure";
+
+export type SessionModelContextForkFacts = {
+  latestMessageId?: string;
+  turn?: SessionForkTurn;
+  tokenPressure?: SessionModelContextTokenPressure;
+};
+
+export type SessionModelContextTokenPressure = {
+  tokens: number;
+  nonToolMessages: number;
 };
 
 export type SessionTranscriptReadSnapshot = {
@@ -56,16 +77,40 @@ export type SessionTranscriptContextSnapshot = {
   messages: AgentMessage[];
   header: unknown;
   version?: SessionTranscriptContextVersion;
+  seed?: {
+    omittedCount: number;
+    omittedNonSummary: boolean;
+    retainedInputTokens: number;
+    admittedUser?: AgentMessage;
+    summary?: AgentMessage;
+  };
+};
+
+export type SessionContextSeedRequest = {
+  maxBytes: number;
+  tokenBudget: number;
+  admittedKey?: string;
+  beforeAdmittedUser: boolean;
+};
+
+export type SessionCompactionPreparation = {
+  sessionTarget: SessionTranscriptRuntimeTarget;
+  entry: InternalSessionEntry | undefined;
+  runtimeEntry: InternalSessionEntry | undefined;
+  primaryConversation: ConversationRecord | undefined;
 };
 
 export type PreparedSessionTranscriptHydration =
-  | { kind: "full"; snapshot: SessionTranscriptReadSnapshot }
+  | {
+      kind: "full";
+      snapshot: SessionTranscriptReadSnapshot;
+    }
   | {
       kind: "bounded";
       snapshot: SessionTranscriptBoundedActiveContext;
       transcript?: SessionTranscriptAnchorFacts;
-      /** Byte and sequence facts for the actor's bounded context residency. */
-      residentRows?: Array<{ rawSeq: number; serializedBytes: number }>;
+      residentRows?: readonly Readonly<{ rawSeq: number; serializedBytes: number }>[];
+      compaction?: SessionCompactionPreparation;
     };
 
 export type SessionPendingInputReceipt =
@@ -74,6 +119,8 @@ export type SessionPendingInputReceipt =
 
 export type SessionTranscriptEventMatch =
   | { kind: "latest" }
+  | { kind: "custom-entry"; customType: string }
+  | { kind: "canvas-widget"; docId: string }
   | { kind: "visible-final"; runId: string }
   | {
       kind: "idempotency";
@@ -84,9 +131,28 @@ export type SessionTranscriptEventMatch =
     }
   | { kind: "active-assistant"; runId: string };
 
+export type SessionTranscriptMatchCaller =
+  | "background-result"
+  | "internal-source-reply"
+  | "committed-source-reply"
+  | "subagent-final-answer"
+  | "canvas-widget"
+  | "public-session-widget";
+
+export type SessionTranscriptMatchDiagnostics = {
+  caller?: SessionTranscriptMatchCaller;
+  selector: SessionTranscriptEventMatch["kind"];
+  outcome: "incomplete" | "hit" | "miss";
+  rowsVisited: number;
+  projectedRows: number;
+  identityRows: number;
+  coldRows: number;
+};
+
 export type SessionContextMessagesWorkerInput = {
   kind: "context-messages";
   target: SessionTranscriptRuntimeTarget;
   admission?: UserTurnTranscriptAdmissionReceipt;
   expectedIdentity?: import("../../infra/sqlite-worker-identity.js").DatabaseFileIdentity;
+  seed?: SessionContextSeedRequest;
 };

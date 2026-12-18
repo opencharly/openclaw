@@ -10,7 +10,13 @@ import { inspectGatewayHeapLimit } from "../../daemon/gateway-heap.js";
 import type { FindExtraGatewayServicesOptions } from "../../daemon/inspect.js";
 import { formatServiceLabel } from "../../daemon/runtime-format.js";
 import type { ServiceConfigAudit } from "../../daemon/service-audit.js";
-import { summarizeGatewayServiceLayout } from "../../daemon/service-layout.js";
+import { mergeGatewayServiceEnv } from "../../daemon/service-env-merge.js";
+import {
+  inspectGatewayServiceInstallationDrift,
+  summarizeGatewayServiceLayout,
+} from "../../daemon/service-layout.js";
+import type { GatewayServiceCommandConfig } from "../../daemon/service-types.js";
+import { projectGatewayUrlForDiagnostics } from "../../gateway/connection-details.js";
 import { gatewaySecretInputPathCanWin } from "../../gateway/credentials-secret-inputs.js";
 import { trimToUndefined } from "../../gateway/credentials.js";
 import { resolveGatewayRequiredListenHosts } from "../../gateway/net.js";
@@ -19,11 +25,15 @@ import {
   ALL_GATEWAY_SECRET_INPUT_PATHS,
   readGatewaySecretInputValue,
 } from "../../gateway/secret-input-paths.js";
-import { readGatewayLastShutdown } from "../../infra/gateway-boot-lifecycle.js";
+import {
+  readGatewayLastShutdownAsync,
+  readGatewayRecentCrashesAsync,
+} from "../../infra/gateway-boot-lifecycle.js";
 import { isGatewayExternallySupervised } from "../../infra/gateway-supervision.js";
-import { formatPortDiagnostics } from "../../infra/ports-format.js";
+import { resolveOpenClawPackageRoot } from "../../infra/openclaw-root.js";
 import { inspectPortConnections } from "../../infra/ports-inspect.js";
 import type { PortConnection } from "../../infra/ports-types.js";
+import { resolveEnvironmentValue } from "../../infra/process-env.js";
 import { readGatewayRestartHandoffSync } from "../../infra/restart-handoff.js";
 import { describeUnreadableStateDatabase } from "../../infra/state-repair-message.js";
 import { inspectWindowsGatewayFirewall } from "../../infra/windows-gateway-firewall-diagnostics.js";
@@ -38,25 +48,18 @@ import {
 import { VERSION } from "../../version.js";
 import { resolveGatewayLocalPortOverride } from "../gateway-port-option.js";
 import { parseTimeoutMsWithFallback } from "../parse-timeout.js";
-import { normalizeListenerAddress } from "./shared.js";
+import { formatGatewayServiceInstallationDrift, type GatewayCrashHistory } from "./shared.js";
 import { readDaemonStatusConfig } from "./status.config.js";
-import {
-  inspectDaemonPortStatuses,
-  resolveGatewayStatusProbeConfig,
-  resolveGatewayStatusSummary,
-} from "./status.gateway.js";
+import { inspectDaemonPortStatuses, resolveGatewayStatusSummary } from "./status.gateway.js";
 import { projectDaemonRuntimeStatus } from "./status.projection.js";
 import { readDaemonServiceStatus } from "./status.service.js";
 import type { GatewayRpcOpts } from "./types.js";
 
 async function loadDaemonConfigContext(
-  serviceEnv?: Record<string, string>,
+  command: GatewayServiceCommandConfig | null,
   opts: { deep?: boolean } = {},
 ) {
-  const mergedDaemonEnv = {
-    ...process.env,
-    ...(serviceEnv ?? undefined),
-  } satisfies Record<string, string | undefined>;
+  const mergedDaemonEnv = mergeGatewayServiceEnv(process.env, command);
 
   const cliConfigPath = resolveConfigPath(process.env, resolveStateDir(process.env));
   const daemonConfigPath = resolveConfigPath(mergedDaemonEnv, resolveStateDir(mergedDaemonEnv));
@@ -66,8 +69,7 @@ async function loadDaemonConfigContext(
     configPath: cliConfigPath,
     deep: opts.deep,
   });
-  const sharesDaemonConfigContext =
-    sameConfigPath && (cliConfigRead.mode === "fast" || !serviceEnv);
+  const sharesDaemonConfigContext = sameConfigPath && (cliConfigRead.mode === "fast" || !command);
   const daemonConfigRead = sharesDaemonConfigContext
     ? cliConfigRead
     : await readDaemonStatusConfig({
@@ -111,11 +113,10 @@ function hasActiveGatewayExecProbeCredential(params: {
   cfg: OpenClawConfig;
   env: NodeJS.ProcessEnv;
   explicitAuth: { token?: string; password?: string };
-  mode: "local" | "remote";
 }): boolean {
   const cfg = resolveGatewayProbeCredentialConfig({
     cfg: params.cfg,
-    mode: params.mode,
+    mode: "local",
   });
   return ALL_GATEWAY_SECRET_INPUT_PATHS.some((path) => {
     if (
@@ -123,10 +124,8 @@ function hasActiveGatewayExecProbeCredential(params: {
         config: cfg,
         env: params.env,
         explicitAuth: params.explicitAuth,
-        modeOverride: params.mode,
+        modeOverride: "local",
         path,
-        // Remote probe config suppresses ambient credentials across auth types.
-        // Mirror that owner here so env auth cannot hide a winning exec ref.
         remoteTokenFallback: "remote-only",
         remotePasswordFallback: "remote-only",
       })
@@ -144,8 +143,10 @@ function hasActiveGatewayExecProbeCredential(params: {
 async function gatherDaemonStatusImpl(
   opts: {
     rpc: GatewayRpcOpts;
+    dashboardTarget?: { port: number; probeUrl: string };
     probe: boolean;
     requireRpc?: boolean;
+    signal?: AbortSignal;
     deep?: boolean;
     allowExecSecretRefs?: boolean;
     pluginVersionTarget?: "running" | "restart";
@@ -162,33 +163,45 @@ async function gatherDaemonStatusImpl(
   });
   const { command, env: serviceEnv, loadState, runtime } = serviceState;
   const loaded = loadState.status === "loaded";
-  // An explicit local port or separate process context does not select the
-  // native service. Keep that service visible without borrowing its target or auth.
   const useNativeServiceTargetContext =
     !serviceState.inspectionFailed &&
+    command?.foreignServiceAccount === undefined &&
     localPortOverride === undefined &&
     serviceState.inspectionReason !== "service-manager-unavailable" &&
     isDefaultInstallIdentity(process.env) &&
     !isGatewayExternallySupervised(process.env);
   const targetServiceCommand = useNativeServiceTargetContext ? command : null;
-  // The RPC handshake can fail while the service still runs another install, so
-  // resolve the locally readable service install facts here and hand them to the
-  // renderer instead of leaving it dependent on Gateway metadata.
   const serviceLayout = command
     ? await summarizeGatewayServiceLayout(command).catch(() => undefined)
     : undefined;
+  const activePackageRoot = serviceLayout?.packageRootReal
+    ? await resolveOpenClawPackageRoot({
+        moduleUrl: import.meta.url,
+        argv1: process.argv[1],
+      }).catch(() => null)
+    : null;
+  const installationDrift = activePackageRoot
+    ? await inspectGatewayServiceInstallationDrift(serviceLayout, activePackageRoot).catch(
+        () => undefined,
+      )
+    : undefined;
+  let refusedRestartRecovery: string | undefined;
   if (opts.deep && !trimToUndefined(opts.rpc.url)) {
-    const { preflightOpenClawDatabaseSchemas, OpenClawDatabaseSchemaPreflightError } =
-      await import("../../state/openclaw-database-preflight.js");
-    // Diagnose a refused database before config and lifecycle readers try to open it.
+    const {
+      preflightOpenClawDatabaseSchemas,
+      OpenClawDatabaseSchemaPreflightError,
+      getOpenClawDatabaseReadinessFailure,
+    } = await import("../../state/openclaw-database-preflight.js");
+    const stateEnv = mergeGatewayServiceEnv(process.env, targetServiceCommand);
     const schemas = await preflightOpenClawDatabaseSchemas({
-      env: { ...process.env, ...targetServiceCommand?.environment },
+      env: stateEnv,
       scope: "state",
+      preferStateWalRead: true,
+      signal: opts.signal,
     });
     if (schemas.incompatible.length > 0) {
       throw new OpenClawDatabaseSchemaPreflightError(schemas.incompatible);
     }
-    // Config readers would otherwise report this database failure as a config read failure.
     const unreadableStateDatabase = schemas.indeterminate.find(
       (database) => database.kind === "state",
     );
@@ -196,18 +209,25 @@ async function gatherDaemonStatusImpl(
       const { problem, recovery } = describeUnreadableStateDatabase(
         unreadableStateDatabase.path,
         unreadableStateDatabase.reason,
+        { cause: getOpenClawDatabaseReadinessFailure(unreadableStateDatabase) },
       );
       throw new Error(`${problem}. ${recovery}`);
     }
+    refusedRestartRecovery =
+      installationDrift && runtime?.status === "stopped"
+        ? await import("../update-cli/update-refused-restart-recovery.js")
+            .then(({ readRefusedRestartRecovery }) =>
+              readRefusedRestartRecovery({ activeRoot: activePackageRoot, stateEnv }),
+            )
+            .catch(() => undefined)
+        : undefined;
   }
   const restartHandoff = opts.deep ? readGatewayRestartHandoffSync(serviceEnv) : null;
   const configAudit: ServiceConfigAudit = await import("../../daemon/service-audit.js").then(
-    ({ auditGatewayServiceConfig }) =>
-      auditGatewayServiceConfig({
-        env: process.env,
-        command,
-        timeoutMs,
-      }),
+    async ({ auditGatewayServiceConfig, reportableDefinitionError }) => {
+      const audit = await auditGatewayServiceConfig({ env: process.env, command, timeoutMs });
+      return { ...audit, definitionDriftError: reportableDefinitionError(audit) };
+    },
   );
   const {
     mergedDaemonEnv,
@@ -216,21 +236,60 @@ async function gatherDaemonStatusImpl(
     cliConfigSummary,
     daemonConfigSummary,
     configMismatch,
-  } = await loadDaemonConfigContext(targetServiceCommand?.environment, { deep: opts.deep });
-  const { gateway, daemonPort, cliPort, probeUrl, probeUrlOverride } =
-    await resolveGatewayStatusSummary({
-      cliCfg,
-      daemonCfg,
-      mergedDaemonEnv,
-      commandProgramArguments: targetServiceCommand?.programArguments,
-      rpcUrlOverride: opts.rpc.url,
-      localPortOverride,
-    });
+  } = await loadDaemonConfigContext(targetServiceCommand, {
+    deep: opts.deep,
+  });
+  const { dashboardTarget } = opts;
+  const summary = await resolveGatewayStatusSummary({
+    cliCfg,
+    daemonCfg,
+    mergedDaemonEnv:
+      dashboardTarget && targetServiceCommand
+        ? {
+            ...mergedDaemonEnv,
+            OPENCLAW_GATEWAY_PORT: resolveEnvironmentValue(
+              targetServiceCommand.environment,
+              "OPENCLAW_GATEWAY_PORT",
+            ),
+          }
+        : mergedDaemonEnv,
+    commandProgramArguments: targetServiceCommand?.programArguments,
+    rpcUrlOverride: opts.rpc.url,
+    localPortOverride,
+  });
+  const { daemonPort } = summary;
+  const cliPort = dashboardTarget?.port ?? summary.cliPort;
+  const selectedUrl = dashboardTarget && new URL(dashboardTarget.probeUrl);
+  const dashboardMatchesNative =
+    selectedUrl !== undefined &&
+    (loadState.status === "not-loaded" || targetServiceCommand !== null) &&
+    dashboardTarget?.port === daemonPort &&
+    selectedUrl.protocol === (summary.gateway.tlsEnabled ? "wss:" : "ws:") &&
+    (selectedUrl.hostname === "127.0.0.1" || selectedUrl.hostname === summary.gateway.bindHost);
+  const probeUrlOverride =
+    summary.probeUrlOverride ??
+    (dashboardTarget && !(dashboardMatchesNative && dashboardTarget.probeUrl === summary.probeUrl)
+      ? dashboardTarget.probeUrl
+      : null);
+  const probeUrl = probeUrlOverride ?? summary.probeUrl;
+  const gateway = dashboardTarget
+    ? { ...summary.gateway, probeUrl: projectGatewayUrlForDiagnostics(probeUrl) }
+    : summary.gateway;
   const hasUrlOverride = Boolean(probeUrlOverride);
-  const serviceTargetsProbe = useNativeServiceTargetContext && !hasUrlOverride;
+  const serviceTargetsProbe =
+    useNativeServiceTargetContext &&
+    (dashboardTarget ? dashboardMatchesNative && !summary.probeUrlOverride : !hasUrlOverride);
   const shouldInspectLocalGateway = !hasUrlOverride;
   const lastShutdown =
-    opts.deep && shouldInspectLocalGateway ? readGatewayLastShutdown(mergedDaemonEnv) : undefined;
+    opts.deep && shouldInspectLocalGateway
+      ? await readGatewayLastShutdownAsync(mergedDaemonEnv).catch(() => undefined)
+      : undefined;
+  const crashHistory: GatewayCrashHistory | undefined = shouldInspectLocalGateway
+    ? await readGatewayRecentCrashesAsync(mergedDaemonEnv).then(
+        (recentCrashes) => ({ recentCrashes }),
+        (error: unknown) => ({ crashHistoryError: String(error) }),
+      )
+    : undefined;
   let duelingScopesWarning: string | null = null;
   if (opts.deep && serviceTargetsProbe && process.platform === "linux") {
     const { findSystemdGatewayInstallation, formatDuelingScopesWarning } =
@@ -244,9 +303,7 @@ async function gatherDaemonStatusImpl(
     opts.deep === true && shouldInspectLocalGateway
       ? await inspectWindowsGatewayFirewall({
           bind: gateway.bindMode,
-          mode: "quick",
           port: daemonPort,
-          platform: process.platform,
         })
       : undefined;
   const { portStatus, portCliStatus } = await inspectDaemonPortStatuses({
@@ -260,23 +317,35 @@ async function gatherDaemonStatusImpl(
     gatewayMode: shouldInspectLocalGateway ? "local" : "remote",
   });
 
-  const extraServices = opts.deep
-    ? await import("../../daemon/inspect.js")
-        .then(({ findExtraGatewayServices }) =>
-          findExtraGatewayServices(process.env, {
-            deep: true,
-          }),
-        )
-        .then(({ services }) =>
-          services.filter(
-            (extra) =>
-              extra.platform !== "linux" ||
-              extra.scope !== runtime?.systemd?.scope ||
-              extra.label !== runtime?.systemd?.unit,
-          ),
-        )
-        .catch(() => [])
-    : [];
+  let extraServices: Awaited<
+    ReturnType<typeof import("../../daemon/inspect.js").findExtraGatewayServices>
+  >["services"] = [];
+  let extraServiceInspectionErrors: Awaited<
+    ReturnType<typeof import("../../daemon/inspect.js").findExtraGatewayServices>
+  >["errors"] = [];
+  if (opts.deep) {
+    try {
+      const found = await import("../../daemon/inspect.js").then(({ findExtraGatewayServices }) =>
+        findExtraGatewayServices(process.env, {
+          deep: true,
+        }),
+      );
+      extraServices = found.services.filter(
+        (extra) =>
+          extra.platform !== "linux" ||
+          extra.scope !== runtime?.systemd?.scope ||
+          extra.label !== runtime?.systemd?.unit,
+      );
+      extraServiceInspectionErrors = found.errors;
+    } catch {
+      extraServiceInspectionErrors = [
+        {
+          source: "gateway-services",
+          message: "Gateway service inspection failed.",
+        },
+      ];
+    }
+  }
   const launchdDiagnostics =
     process.platform === "darwin"
       ? await import("./status.launchd.js").then(({ gatherLaunchdJobDiagnostics }) =>
@@ -307,14 +376,12 @@ async function gatherDaemonStatusImpl(
         cfg: daemonCfg,
         env: mergedDaemonEnv,
         explicitAuth,
-        mode: "local",
       });
     if (probeUrlOverride || explicitAuth.token || explicitAuth.password) {
       daemonProbeAuth = explicitAuth;
     } else if (daemonCfg.gateway?.auth?.mode === "none") {
       daemonProbeAuth = {};
     } else if (canResolveProbeAuth) {
-      // Trusted-proxy probes still use the local-direct password owned by this resolver.
       const probeAuthResolution = await import("../../gateway/probe-auth.js").then(
         ({ resolveGatewayProbeAuthSafeWithSecretInputs }) =>
           resolveGatewayProbeAuthSafeWithSecretInputs({
@@ -343,11 +410,30 @@ async function gatherDaemonStatusImpl(
           localPortOverride,
           token: daemonProbeAuth?.token,
           password: daemonProbeAuth?.password,
-          config: resolveGatewayStatusProbeConfig({ config: daemonCfg, hasUrlOverride }),
+          config: {
+            ...daemonCfg,
+            gateway: {
+              ...daemonCfg.gateway,
+              mode: "local",
+              remote: daemonCfg.gateway?.remote
+                ? {
+                    url: daemonCfg.gateway.remote.url,
+                    edgeAuth: daemonCfg.gateway.remote.edgeAuth,
+                    tlsFingerprint: daemonCfg.gateway.remote.tlsFingerprint,
+                  }
+                : undefined,
+              auth:
+                !hasUrlOverride && daemonCfg.gateway?.auth?.mode
+                  ? { mode: daemonCfg.gateway.auth.mode }
+                  : undefined,
+              tls: undefined,
+            },
+          },
           tlsFingerprint: localCertificate?.ok
             ? localCertificate.value.fingerprintSha256
             : undefined,
           timeoutMs,
+          ...(opts.signal ? { signal: opts.signal } : {}),
           json: opts.rpc.json,
           requireRpc: opts.requireRpc,
           allowRpcConfigCredentials,
@@ -381,35 +467,23 @@ async function gatherDaemonStatusImpl(
   if (
     shouldInspectLocalGateway &&
     loaded &&
-    runtime?.status === "running" &&
     portStatus &&
     (portStatus.status !== "busy" || rpc?.ok === false)
   ) {
     lastError = (await readLastGatewayErrorLine(mergedDaemonEnv)) ?? undefined;
   }
 
-  // Plugin version drift detection. Status compares with the running Gateway;
-  // Doctor can request the installed service version that a restart will load.
-  // Reading records with the merged daemon environment inspects the managed service's
-  // profile/state dir, so remote/explicit URL probes need remote-owned
-  // diagnostics instead.
-  // Status omits unreadable advisory data; Doctor reports restart readiness as unresolved.
-  // Registry repair lookups belong to deep-status and Doctor command owners;
-  // readiness, support, and triage must not wait for the public registry.
   let pluginVersionDrift: PluginVersionDriftReport | undefined;
   let pluginVersionRestartReadiness: PluginVersionRestartReadiness | undefined;
   if (shouldInspectLocalGateway) {
     const loadInstallRecords = () =>
       loadInstalledPluginIndexInstallRecords({
         env: mergedDaemonEnv,
-        artifactPreservingReadOnly: true,
       });
     try {
       if (opts.pluginVersionTarget === "restart") {
         const runningGatewayVersion = gatewayVersion ?? undefined;
-        if (!useNativeServiceTargetContext || (!targetServiceCommand && !loaded)) {
-          // Only the authoritative loaded native service can define restart readiness.
-        } else {
+        if (useNativeServiceTargetContext && (targetServiceCommand || loaded)) {
           const installRecords = await loadInstallRecords();
           if (hasOfficialPluginVersionCandidates({ installRecords, config: daemonCfg })) {
             if (!targetServiceCommand) {
@@ -480,7 +554,7 @@ async function gatherDaemonStatusImpl(
 
   return {
     cli: projection.cli,
-    logFile: resolveConfiguredLogFilePath(cliCfg),
+    logFile: await resolveConfiguredLogFilePath(cliCfg),
     service: {
       inspectionReason: serviceState.inspectionReason,
       label: formatServiceLabel(service.label, runtime),
@@ -495,6 +569,15 @@ async function gatherDaemonStatusImpl(
       command,
       ...projection.runtimeIntent,
       ...(serviceLayout ? { layout: serviceLayout } : {}),
+      ...(installationDrift
+        ? {
+            installationDrift: formatGatewayServiceInstallationDrift(
+              installationDrift,
+              process.env,
+              { command, nextStep: refusedRestartRecovery },
+            ),
+          }
+        : {}),
       runtime: runtime?.inspectionFailure
         ? {
             ...runtime,
@@ -506,7 +589,6 @@ async function gatherDaemonStatusImpl(
         ? {
             gatewayHeap: inspectGatewayHeapLimit(
               command.environment?.NODE_OPTIONS,
-              {},
               command.programArguments,
             ),
           }
@@ -521,6 +603,7 @@ async function gatherDaemonStatusImpl(
     },
     gateway: {
       ...gateway,
+      ...crashHistory,
       ...(lastShutdown ? { lastShutdown } : {}),
       ...(duelingScopesWarning ? { duelingScopesWarning } : {}),
       ...(windowsFirewall?.applies ? { windowsFirewall } : {}),
@@ -553,6 +636,7 @@ async function gatherDaemonStatusImpl(
         }
       : {}),
     extraServices,
+    ...(extraServiceInspectionErrors.length > 0 ? { extraServiceInspectionErrors } : {}),
     ...(pluginVersionDrift ? { pluginVersionDrift } : {}),
     ...(pluginVersionRestartReadiness ? { pluginVersionRestartReadiness } : {}),
   };
@@ -591,26 +675,4 @@ export async function gatherDaemonStatus(
   opts: Parameters<typeof gatherDaemonStatusImpl>[0],
 ): Promise<DaemonStatus> {
   return gatherDaemonStatusImpl(opts);
-}
-
-export function renderPortDiagnosticsForCli({ port }: DaemonStatus, rpcOk?: boolean): string[] {
-  if (!port || port.status === undefined || port.status === "free" || rpcOk === true) {
-    return [];
-  }
-  return formatPortDiagnostics({
-    port: port.port,
-    status: port.status,
-    listeners: port.listeners,
-    hints: port.hints,
-  });
-}
-
-export function resolvePortListeningAddresses(status: DaemonStatus): string[] {
-  return Array.from(
-    new Set(
-      status.port?.listeners
-        ?.map((l) => (l.address ? normalizeListenerAddress(l.address) : ""))
-        .filter((v): v is string => Boolean(v)) ?? [],
-    ),
-  );
 }

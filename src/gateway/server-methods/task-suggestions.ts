@@ -1,4 +1,5 @@
 import path from "node:path";
+import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import {
   ErrorCodes,
   GatewayErrorDetailCodes,
@@ -12,7 +13,6 @@ import {
   validateTaskSuggestionsListParams,
 } from "../../../packages/gateway-protocol/src/index.js";
 import { resolveSessionWorkStartError } from "../../config/sessions.js";
-import { captureIncognitoSessionSource } from "../../config/sessions/session-incognito-binding.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { formatErrorMessage } from "../../infra/errors.js";
 import { resolveProjectCheckout } from "../../projects/project-checkout.js";
@@ -25,16 +25,16 @@ import type {
   PreparedSessionMutationFacts,
   SessionSharingTarget,
 } from "../session-sharing-policy.js";
+import { withSessionSharingTarget } from "../session-sharing-policy.js";
 import {
   prepareSessionMutationFacts,
   type SessionFactsRead,
 } from "../session-sharing-preparation.js";
+import { prepareSessionSharingProfiles } from "../session-sharing-read.js";
 import {
-  authorizeSessionSharingTarget,
+  prepareProjectedSessionSharing,
   createSessionListEntryFilter,
-  resolveSessionSharingTargetAsync,
 } from "../session-sharing.js";
-import { loadGatewaySessionEntryReadOnlyInWorker } from "../session-utils-store-worker.js";
 import {
   beginTaskSuggestionAcceptance,
   createTaskSuggestion,
@@ -43,7 +43,8 @@ import {
   listTaskSuggestions,
 } from "../task-suggestion-registry.js";
 import { handleChatSend } from "./chat-send-handler.js";
-import { listWorkerProfiles } from "./environments.js";
+import { listWorkerProfiles } from "./environments.profiles.js";
+import { respondError } from "./response.js";
 import {
   retainForwardedSessionMutationAuthorization,
   withSessionMutationCommitGuard,
@@ -83,21 +84,33 @@ async function authorizeSuggestedTaskSource(params: {
   taskId: string;
 }): Promise<{ ok: true; agentId: string } | { ok: false; error: ErrorShape }> {
   const suggestion = getTaskSuggestion(params.taskId);
-  const target = suggestion
-    ? await resolveSessionSharingTargetAsync({
-        cfg: params.cfg,
-        sessionKey: suggestion.sessionKey,
-        agentId: suggestion.agentId,
-      })
-    : null;
-  if (!target) {
+  if (!suggestion) {
     return {
       ok: false,
       error: errorShape(ErrorCodes.INVALID_REQUEST, "task suggestion was not found"),
     };
   }
-  const error = authorizeSessionSharingTarget({ cfg: params.cfg, client: params.client, target });
-  return error ? { ok: false, error } : { ok: true, agentId: target.agentId };
+  const profiles = await prepareSessionSharingProfiles(params.client);
+  return withSessionSharingTarget(
+    { cfg: params.cfg, sessionKey: suggestion.sessionKey, agentId: suggestion.agentId },
+    ({ target, members, assertCurrent }) => {
+      assertCurrent();
+      if (!target) {
+        return {
+          ok: false,
+          error: errorShape(ErrorCodes.INVALID_REQUEST, "task suggestion was not found"),
+        };
+      }
+      const sharing = prepareProjectedSessionSharing({
+        cfg: params.cfg,
+        client: params.client,
+        profiles,
+        isMember: (_target, id) => members.some((member) => member.identityId === id),
+      });
+      const error = sharing.authorizeTarget(target);
+      return error ? { ok: false, error } : { ok: true, agentId: target.agentId };
+    },
+  );
 }
 
 async function captureSuggestedTaskResponse(
@@ -205,8 +218,6 @@ async function createSuggestedTaskSession(
   const cwd = params.cwd ?? params.suggestion.cwd;
   if (params.mode === "worktree") {
     try {
-      // Validate before persisting deferred setup: otherwise acceptance succeeds
-      // and the first turn fails before the agent can help select a repository.
       await resolveProjectCheckout(cwd);
     } catch {
       return restoreSuggestedTaskClaim({
@@ -220,7 +231,6 @@ async function createSuggestedTaskSession(
       });
     }
   }
-  // Starting a follow-up authorizes the task, not a change of workspace.
   const task =
     params.mode === "local"
       ? `Start by addressing this task in the current folder. If an isolated Git worktree is needed, explain why and ask the user before creating or switching to it.\n\n${params.suggestion.prompt}`
@@ -249,11 +259,8 @@ async function createSuggestedTaskSession(
   if (!sessionResponse.ok) {
     return await fail(sessionKey, sessionResponse.error);
   }
-  const { payload } = sessionResponse;
-  const key =
-    payload && typeof payload === "object" && typeof (payload as { key?: unknown }).key === "string"
-      ? (payload as { key: string }).key
-      : undefined;
+  const payload = asOptionalRecord(sessionResponse.payload);
+  const key = typeof payload?.key === "string" ? payload.key : undefined;
   if (!key) {
     return await fail(
       sessionKey,
@@ -278,17 +285,11 @@ async function createSuggestedTaskSession(
     if (sendError) {
       return await fail(key, sendError);
     }
-  } else {
-    const result = payload as { runError?: unknown; runStarted?: unknown };
-    if (result.runStarted !== true) {
-      const runMessage =
-        result.runError &&
-        typeof result.runError === "object" &&
-        typeof (result.runError as { message?: unknown }).message === "string"
-          ? (result.runError as { message: string }).message
-          : "initial task did not start";
-      return await fail(key, errorShape(ErrorCodes.UNAVAILABLE, runMessage));
-    }
+  } else if (payload?.runStarted !== true) {
+    const runError = asOptionalRecord(payload?.runError);
+    const runMessage =
+      typeof runError?.message === "string" ? runError.message : "initial task did not start";
+    return await fail(key, errorShape(ErrorCodes.UNAVAILABLE, runMessage));
   }
   return finishSuggestedTaskAcceptance({ ...params, sessionKey: key });
 }
@@ -299,30 +300,19 @@ async function deliverSuggestedTaskToSourceSession(
   const { agentId } = params;
   const fail = (error: NonNullable<Parameters<RespondFn>[2]>) =>
     restoreSuggestedTaskClaim({ taskId: params.taskId, options: params.options, error });
-  let sourceFacts: SessionFactsRead<PreparedSessionMutationFacts> | undefined;
-  let nativeSource: Awaited<ReturnType<typeof loadGatewaySessionEntryReadOnlyInWorker>> | undefined;
+  let sourceFacts: SessionFactsRead<PreparedSessionMutationFacts>;
   try {
-    if (captureIncognitoSessionSource({ sessionKey: params.suggestion.sessionKey, agentId })) {
-      sourceFacts = await prepareSessionMutationFacts({
-        cfg: params.options.context.getRuntimeConfig(),
-        sessionKey: params.suggestion.sessionKey,
-        agentId,
-        allowMissing: true,
-      });
-    } else {
-      nativeSource = await loadGatewaySessionEntryReadOnlyInWorker({
-        cfg: params.options.context.getRuntimeConfig(),
-        key: params.suggestion.sessionKey,
-        agentId,
-      });
-    }
+    sourceFacts = await prepareSessionMutationFacts({
+      cfg: params.options.context.getRuntimeConfig(),
+      sessionKey: params.suggestion.sessionKey,
+      agentId,
+      allowMissing: true,
+    });
   } catch (error) {
     return fail(errorShape(ErrorCodes.UNAVAILABLE, formatErrorMessage(error)));
   }
   try {
-    const source = sourceFacts
-      ? sourceFacts.readCurrent(params.options.context.getRuntimeConfig()).target
-      : nativeSource;
+    const source = sourceFacts.readCurrent(params.options.context.getRuntimeConfig()).target;
     if (!source?.entry?.sessionId) {
       return fail(
         errorShape(
@@ -349,7 +339,7 @@ async function deliverSuggestedTaskToSourceSession(
       sessionKey: params.suggestion.sessionKey,
     });
   } finally {
-    sourceFacts?.release();
+    sourceFacts.release();
   }
 }
 
@@ -371,39 +361,59 @@ export const taskSuggestionsHandlers: GatewayRequestHandlers = {
         return;
       }
       const cfg = context.getRuntimeConfig();
-      const needsVisibilityFilter = hasOperatorBoundary(client, cfg);
       const suggestions = listTaskSuggestions({
         ...params,
         ...(sessionOwner ? { agentId: sessionOwner.agentId } : {}),
       });
-      const targets = needsVisibilityFilter
-        ? await Promise.all(
-            suggestions.map((suggestion) =>
-              resolveSessionSharingTargetAsync({
-                cfg,
-                sessionKey: suggestion.sessionKey,
-                agentId: suggestion.agentId,
-              }),
-            ),
-          )
-        : undefined;
-      const currentCfg = context.getRuntimeConfig();
-      const visibilityFilter = hasOperatorBoundary(client, currentCfg)
-        ? createSessionListEntryFilter({ client, cfg: currentCfg })
-        : undefined;
-      respond(
-        true,
-        {
-          suggestions: suggestions.filter((_, index) => {
-            const target = targets?.[index];
-            return (
-              !visibilityFilter ||
-              Boolean(target && visibilityFilter(target.storeKey, target.entry))
+      if (!hasOperatorBoundary(client, cfg) || !createSessionListEntryFilter({ client, cfg })) {
+        respond(true, { suggestions }, undefined);
+        return;
+      }
+      const reads = new Map<string, SessionFactsRead<PreparedSessionMutationFacts> | null>();
+      const sourceKey = (suggestion: TaskSuggestion) =>
+        JSON.stringify([suggestion.agentId, suggestion.sessionKey]);
+      try {
+        for (const suggestion of suggestions) {
+          const key = sourceKey(suggestion);
+          if (!reads.has(key)) {
+            const requestedAgent = resolveRequestedSessionAgentId(
+              cfg,
+              suggestion.sessionKey,
+              suggestion.agentId,
             );
-          }),
-        },
-        undefined,
-      );
+            reads.set(
+              key,
+              requestedAgent.ok
+                ? await prepareSessionMutationFacts({
+                    cfg,
+                    sessionKey: suggestion.sessionKey,
+                    agentId: requestedAgent.agentId,
+                    allowMissing: true,
+                  })
+                : null,
+            );
+          }
+        }
+        const currentConfig = context.getRuntimeConfig();
+        const visibilityFilter = createSessionListEntryFilter({ client, cfg: currentConfig });
+        const visible = visibilityFilter
+          ? suggestions.filter((suggestion) => {
+              const facts = reads.get(sourceKey(suggestion))?.readCurrent(currentConfig);
+              const target = facts?.target;
+              const currentFilter = createSessionListEntryFilter({
+                client,
+                cfg: currentConfig,
+                membership: facts?.membership,
+              });
+              return Boolean(target && currentFilter?.(target.storeKey, target.entry) !== false);
+            })
+          : suggestions;
+        respond(true, { suggestions: visible }, undefined);
+      } finally {
+        for (const read of reads.values()) {
+          read?.release();
+        }
+      }
     },
   ),
   "taskSuggestions.create": defineValidatedGatewayHandler(
@@ -411,11 +421,7 @@ export const taskSuggestionsHandlers: GatewayRequestHandlers = {
     validateTaskSuggestionsCreateParams,
     ({ params, respond, context }) => {
       if (!path.isAbsolute(params.cwd)) {
-        respond(
-          false,
-          undefined,
-          errorShape(ErrorCodes.INVALID_REQUEST, "task suggestion cwd must be absolute"),
-        );
+        respondError(respond, ErrorCodes.INVALID_REQUEST, "task suggestion cwd must be absolute");
         return;
       }
       const requestedAgentId = params.agentId ? normalizeAgentId(params.agentId) : undefined;
@@ -441,8 +447,6 @@ export const taskSuggestionsHandlers: GatewayRequestHandlers = {
         return;
       }
       const { suggestion } = created;
-      // The registry is ephemeral; live events keep open Control UI tabs in sync
-      // without turning suggestions into durable task state.
       for (const evicted of created.evictedPendingSuggestions) {
         broadcastResolvedTaskSuggestion(context, evicted, "expired");
       }
@@ -461,17 +465,12 @@ export const taskSuggestionsHandlers: GatewayRequestHandlers = {
           outcome.ok ? outcome.result : undefined,
           outcome.ok ? undefined : outcome.error,
         );
-      // Shipped RPC clients omit mode for an explicit worktree choice. Bundled
-      // clients always send local; retain this wire contract for those callers.
       const mode = params.mode ?? "worktree";
       if (params.cwd !== undefined && (mode !== "worktree" || !path.isAbsolute(params.cwd))) {
-        respond(
-          false,
-          undefined,
-          errorShape(
-            ErrorCodes.INVALID_REQUEST,
-            "task suggestion cwd correction requires worktree mode and an absolute repository path",
-          ),
+        respondError(
+          respond,
+          ErrorCodes.INVALID_REQUEST,
+          "task suggestion cwd correction requires worktree mode and an absolute repository path",
         );
         return;
       }
@@ -502,24 +501,17 @@ export const taskSuggestionsHandlers: GatewayRequestHandlers = {
       if (mode === "cloud") {
         const profiles = listWorkerProfiles(options.context);
         if (profiles.length === 0) {
-          respond(
-            false,
-            undefined,
-            errorShape(ErrorCodes.INVALID_REQUEST, "no cloud worker profiles configured"),
-          );
+          respondError(respond, ErrorCodes.INVALID_REQUEST, "no cloud worker profiles configured");
           return;
         }
         cloudProfileId = params.cloudProfileId;
         if (!cloudProfileId || !profiles.some((profile) => profile.id === cloudProfileId)) {
-          respond(
-            false,
-            undefined,
-            errorShape(
-              ErrorCodes.INVALID_REQUEST,
-              cloudProfileId
-                ? `unknown cloud worker profile: ${cloudProfileId}`
-                : "cloudProfileId is required for cloud mode",
-            ),
+          respondError(
+            respond,
+            ErrorCodes.INVALID_REQUEST,
+            cloudProfileId
+              ? `unknown cloud worker profile: ${cloudProfileId}`
+              : "cloudProfileId is required for cloud mode",
           );
           return;
         }
@@ -535,13 +527,10 @@ export const taskSuggestionsHandlers: GatewayRequestHandlers = {
         return;
       }
       if (acceptance.status !== "claimed") {
-        respond(
-          false,
-          undefined,
-          errorShape(
-            acceptance.status === "accepting" ? ErrorCodes.UNAVAILABLE : ErrorCodes.INVALID_REQUEST,
-            `task suggestion cannot be accepted: ${acceptance.status}`,
-          ),
+        respondError(
+          respond,
+          acceptance.status === "accepting" ? ErrorCodes.UNAVAILABLE : ErrorCodes.INVALID_REQUEST,
+          `task suggestion cannot be accepted: ${acceptance.status}`,
         );
         return;
       }

@@ -3,16 +3,15 @@ import {
   normalizeOptionalString,
 } from "@openclaw/normalization-core/string-coerce";
 import { normalizeOptionalTrimmedStringList } from "@openclaw/normalization-core/string-normalization";
+import type { RunEntryThinkingInput } from "../../agents/embedded-agent-runner/run-entry-runtime.js";
 import { resolveFastModeState } from "../../agents/fast-mode.js";
 import {
   findModelInCatalog,
   prepareModelRunCapabilities,
   type PreparedModelThinkingCapability,
 } from "../../agents/model-catalog-lookup.js";
-import {
-  normalizeThinkingCatalogProviders,
-  resolveCandidateThinkingLevel,
-} from "../../agents/thinking-runtime.js";
+import type { ModelFallbackProbeOptions } from "../../agents/model-fallback-attempt.js";
+import { normalizeThinkingCatalogProviders } from "../../agents/thinking-runtime.js";
 import { normalizeChatType } from "../../channels/chat-type.js";
 import { getChannelPlugin } from "../../channels/plugins/index.js";
 import type { ChannelId } from "../../channels/plugins/types.public.js";
@@ -25,17 +24,11 @@ import {
   getScopedChannelsCommandSecretTargets,
 } from "../../cli/command-secret-targets.js";
 import { resolveMessageSecretScope } from "../../cli/message-secret-scope.js";
-import {
-  getRuntimeConfigSnapshot,
-  getRuntimeConfigSourceSnapshot,
-  selectApplicableRuntimeConfig,
-  type OpenClawConfig,
-} from "../../config/config.js";
+import { selectLiveRuntimeConfig, type OpenClawConfig } from "../../config/config.js";
 import type { SessionEntry } from "../../config/sessions.js";
 import {
   isTrustedMessageActionTurnIngress,
   mintMessageActionTurnCapability,
-  resolveMessageActionTurnCapabilityLifetime,
 } from "../../gateway/message-action-turn-capability.js";
 import {
   buildAgentHookContextChannelFields,
@@ -46,16 +39,19 @@ import { readUserTurnPromptReactionSource } from "../../sessions/user-turn-trans
 import { isInternalMessageChannel } from "../../utils/message-channel.js";
 import { isReasoningTagProvider } from "../../utils/provider-utils.js";
 import type { TemplateContext } from "../templating.js";
+import { normalizeThinkLevel } from "../thinking.js";
 import { resolveRunAuthProfile } from "./agent-runner-auth-profile.js";
 import type { AgentTurnParams } from "./agent-runner-execution.types.js";
 import {
   buildReplyRunStateParams,
   resolveModelFallbackOptions,
+  resolveReplyScheduledToolPolicy,
   resolveRunModelHasVision,
 } from "./agent-runner-run-params.js";
 import { hasInboundAudio } from "./inbound-media.js";
 import { resolveOriginMessageProvider } from "./origin-routing.js";
 import type { FollowupRun } from "./queue.js";
+import type { InternalFollowupRun } from "./queue/types.js";
 import { readChannelSourceTurnId } from "./source-turn-id.js";
 export { resolveModelFallbackOptions } from "./agent-runner-run-params.js";
 
@@ -70,16 +66,6 @@ type EmbeddedReplyRoute = Pick<
   | "originatingReplyToMode"
 >;
 
-export function resolveQueuedReplyRuntimeConfig(config: OpenClawConfig): OpenClawConfig {
-  return (
-    selectApplicableRuntimeConfig({
-      inputConfig: config,
-      runtimeConfig: getRuntimeConfigSnapshot(),
-      runtimeSourceConfig: getRuntimeConfigSourceSnapshot(),
-    }) ?? config
-  );
-}
-
 export async function resolveQueuedReplyExecutionConfig(
   config: OpenClawConfig,
   params?: {
@@ -89,7 +75,7 @@ export async function resolveQueuedReplyExecutionConfig(
     agentAccountId?: string;
   },
 ): Promise<OpenClawConfig> {
-  const runtimeConfig = resolveQueuedReplyRuntimeConfig(config);
+  const runtimeConfig = selectLiveRuntimeConfig(config);
   const { resolvedConfig } = await resolveCommandSecretRefsViaGateway({
     config: runtimeConfig,
     commandName: "reply",
@@ -135,8 +121,6 @@ export function buildThreadingToolContext(params: {
   const isRestartSentinelContinuation =
     sessionCtx.InputProvenance?.kind === "internal_system" &&
     sessionCtx.InputProvenance.sourceTool === "restart-sentinel";
-  // Gateway chat IDs identify admitted runs, not messages on the inherited channel.
-  // Keep that identity in sessionCtx for recovery, but never use it as a reply target.
   const currentMessageId = isRestartSentinelContinuation
     ? sessionCtx.ReplyToId
     : isInternalMessageChannel(sessionCtx.Provider ?? sessionCtx.Surface)
@@ -157,7 +141,6 @@ export function buildThreadingToolContext(params: {
     };
   }
   const provider = normalizeChatChannelId(rawProvider) ?? normalizeAnyChannelId(rawProvider);
-  // Fallback for unrecognized/plugin channels (e.g., iMessage before plugin registry init)
   const threading = provider ? getChannelPlugin(provider)?.threading : undefined;
   const context: InternalChannelThreadingToolContext = threading?.buildToolContext
     ? (threading.buildToolContext({
@@ -184,8 +167,6 @@ export function buildThreadingToolContext(params: {
   return {
     ...context,
     currentChannelProvider: provider ?? (rawProvider as ChannelId),
-    // Some providers expose only thread resources as reply targets; explicit
-    // `undefined` means the adapter rejected the generic message-id fallback.
     currentMessageId: hasAdapterCurrentMessageId ? context.currentMessageId : currentMessageId,
     currentSourceTurnId,
     replyToMode: context.replyToMode ?? sessionCtx.ReplyToMode,
@@ -199,21 +180,30 @@ export function resolveFollowupCurrentMessageId(queued: FollowupRun): string | u
     : queued.messageId;
 }
 
-/** Remaps the original inline request without reusing a queued model's clamped level. */
-export function resolveRunThinkingLevelForFallbackCandidate(
-  params: Omit<Parameters<typeof resolveCandidateThinkingLevel>[0], "level"> & {
-    run: FollowupRun["run"];
-  },
-) {
-  const { run, ...candidate } = params;
-  return resolveCandidateThinkingLevel({
-    ...candidate,
-    // Reset and inherited choices already resolved defaults when this turn was admitted.
-    level:
+export function buildRunEntryThinking(
+  run: InternalFollowupRun["run"],
+  sessionThinkLevel: SessionEntry["thinkingLevel"],
+): RunEntryThinkingInput {
+  const override = run.thinkLevelOverride === "default" ? undefined : run.thinkLevelOverride;
+  return {
+    pinnedLevel:
       run.thinkLevelOverride === "default"
-        ? run.thinkLevel
-        : (run.thinkLevelOverride ?? run.thinkLevel),
-  });
+        ? undefined
+        : (override ?? normalizeThinkLevel(sessionThinkLevel)),
+    // A live switch or queued probe can replace the model after admission. Only an
+    // explicit choice should outrank the candidate planner's current profile.
+    selected:
+      run.thinkLevel !== undefined && run.thinkingExplicit !== false
+        ? {
+            provider: run.provider,
+            model: run.model,
+            level: override ?? run.thinkLevel,
+            explicit: true,
+          }
+        : undefined,
+    catalog: run.thinkingCatalog,
+    preparedModelProfile: run.preparedModelProfile,
+  };
 }
 
 export function resolveRunFastModeForFallbackCandidate(params: {
@@ -222,6 +212,7 @@ export function resolveRunFastModeForFallbackCandidate(params: {
   provider: string;
   model: string;
   sessionEntry?: Pick<SessionEntry, "fastMode">;
+  sessionModel?: { provider: string; model: string };
 }) {
   const state = resolveFastModeState({
     cfg: params.config,
@@ -229,9 +220,10 @@ export function resolveRunFastModeForFallbackCandidate(params: {
     model: params.model,
     agentId: params.run.agentId,
     sessionEntry: params.sessionEntry,
+    sessionModel: params.sessionModel ?? params.run,
   });
   return {
-    fastMode: params.run.fastModeOverride ? params.run.fastMode : state.mode,
+    fastMode: params.run.fastModeOverride ? params.run.fastMode : state.requestMode,
     fastModeAutoOnSeconds: params.run.fastModeAutoOnSecondsOverride
       ? params.run.fastModeAutoOnSeconds
       : state.fastAutoOnSeconds,
@@ -261,10 +253,6 @@ function applyReplyRouteToTemplate(params: {
   };
 }
 
-/**
- * Builds message-tool threading context for the queued reply route. Embedded
- * and CLI runtimes share it so the channel adapter decides the default thread.
- */
 export function buildReplyRouteThreadingToolContext(params: {
   run: FollowupRun["run"];
   replyRoute?: EmbeddedReplyRoute;
@@ -298,7 +286,7 @@ function buildEmbeddedContextFromTemplate(params: {
     agentAccountId: sessionCtx.AccountId,
     conversationRoutePeerId: params.run.conversationRoutePeerId,
     messageTo: sessionCtx.OriginatingTo ?? sessionCtx.To,
-    messageThreadId: sessionCtx.MessageThreadId ?? undefined,
+    messageThreadId: sessionCtx.MessageThreadId,
     chatId:
       normalizeOptionalString(sessionCtx.NativeChannelId) ??
       normalizeOptionalString(sessionCtx.ChatId),
@@ -322,16 +310,23 @@ function buildTemplateSenderContext(sessionCtx: TemplateContext) {
   };
 }
 
-/** Reuse the candidate's channel and sender projection for early model routing. */
+export function buildEmbeddedRunContext(
+  params: Parameters<typeof buildEmbeddedContextFromTemplate>[0],
+) {
+  return {
+    ...buildEmbeddedContextFromTemplate(params),
+    ...buildTemplateSenderContext(params.sessionCtx),
+    ...buildReplyRunStateParams(params.run),
+  };
+}
+
 export function buildModelResolveContext(
   params: Parameters<typeof buildEmbeddedContextFromTemplate>[0] & {
     trigger: PluginHookAgentContext["trigger"];
   },
 ) {
   const context = {
-    ...buildEmbeddedContextFromTemplate(params),
-    ...buildTemplateSenderContext(params.sessionCtx),
-    ...buildReplyRunStateParams(params.run),
+    ...buildEmbeddedRunContext(params),
     trigger: params.trigger,
   };
   return {
@@ -341,21 +336,16 @@ export function buildModelResolveContext(
   };
 }
 
-/** Bind either runtime to the same trusted source turn and requester. */
 export function mintReplyMessageActionTurnCapability(
-  turn: Pick<
-    AgentTurnParams,
-    "followupRun" | "sessionCtx" | "opts" | "isHeartbeat" | "runtimePolicySessionKey"
-  >,
+  turn: Pick<AgentTurnParams, "followupRun" | "sessionCtx" | "opts" | "runtimePolicySessionKey">,
   runId: string,
 ): string | undefined {
-  // An event's captured delivery route is not a new trusted channel turn.
-  if (turn.followupRun.run.internalEventExecution) {
+  if (turn.followupRun.run.internalEventExecution || turn.followupRun.run.sessionEventOrigin) {
     return undefined;
   }
   const channelIngress = isTrustedMessageActionTurnIngress(turn.sessionCtx.Provider);
   const dashboardAdmission = turn.opts?.dashboardReadAdmission;
-  if (turn.isHeartbeat || (!channelIngress && turn.sessionCtx.Provider !== "webchat")) {
+  if (!channelIngress && turn.sessionCtx.Provider !== "webchat") {
     return undefined;
   }
   const context = buildEmbeddedContextFromTemplate({
@@ -369,8 +359,6 @@ export function mintReplyMessageActionTurnCapability(
     return undefined;
   }
   if (!channelIngress) {
-    // Read permission stays tied to its original run. A queued prompt instead
-    // brings its own native source custody, bound below to this new execution.
     const dashboard =
       dashboardAdmission?.runId === runId &&
       dashboardAdmission.agentId === context.agentId &&
@@ -397,7 +385,6 @@ export function mintReplyMessageActionTurnCapability(
       assertDashboardReadCurrent: dashboard?.assertCurrent,
       promptReactionSource:
         promptSource && recorder ? { source: promptSource, recorder } : undefined,
-      expiresWithRun: true,
     });
   }
   if (!context.messageProvider || !context.currentChannelId) {
@@ -428,7 +415,6 @@ export function mintReplyMessageActionTurnCapability(
       hasRepliedRef: context.hasRepliedRef,
       sameChannelThreadRequired: context.sameChannelThreadRequired,
     },
-    ...resolveMessageActionTurnCapabilityLifetime(turn.followupRun.run.timeoutMs),
   });
 }
 
@@ -442,87 +428,98 @@ export async function buildEmbeddedRunExecutionParams(params: {
   agentRuntime?: string;
   runId: string;
   promptCacheKey?: string;
-  allowTransientCooldownProbe?: boolean;
+  cooldownProbe?: ModelFallbackProbeOptions;
 }) {
   const authProfile = resolveRunAuthProfile(params.run, params.provider);
-  const embeddedContext = buildEmbeddedContextFromTemplate(params);
-  const senderContext = buildTemplateSenderContext(params.sessionCtx);
-  // Retain the base-input snapshot across thinking and vision discovery.
-  const snapshot = { ...params };
-  const config = snapshot.run.config;
+  const embeddedContext = buildEmbeddedRunContext(params);
+  const config = params.run.config;
+  const automation = params.run.scheduledAutomation;
+  automation?.assertCurrent();
+  const job = automation?.job;
+  const scheduledToolPolicy = resolveReplyScheduledToolPolicy(params.run);
   const { modelFallbackAvailability, fallbacksOverride: modelFallbacksOverride } =
-    resolveModelFallbackOptions(snapshot.run);
+    resolveModelFallbackOptions(params.run);
   let modelThinkingCapability: PreparedModelThinkingCapability | undefined;
-  if (snapshot.agentRuntime) {
-    // Keep the lifecycle-owned catalog module lazy until this turn has a selected runtime.
+  if (params.agentRuntime) {
     const { loadProviderScopedThinkingCatalog } =
       await import("../../agents/model-catalog.runtime.js");
     const observedCatalog = normalizeThinkingCatalogProviders(
       await loadProviderScopedThinkingCatalog({
         config,
-        provider: snapshot.provider,
-        model: snapshot.model,
-        agentRuntime: snapshot.agentRuntime,
-        agentId: snapshot.run.agentId,
-        agentDir: snapshot.run.agentDir,
-        workspaceDir: snapshot.run.workspaceDir,
+        provider: params.provider,
+        model: params.model,
+        agentRuntime: params.agentRuntime,
+        agentId: params.run.agentId,
+        agentDir: params.run.agentDir,
+        workspaceDir: params.run.workspaceDir,
       }),
     );
-    const thinkingCatalog = findModelInCatalog(observedCatalog, snapshot.provider, snapshot.model)
+    const thinkingCatalog = findModelInCatalog(observedCatalog, params.provider, params.model)
       ? observedCatalog
-      : snapshot.run.thinkingCatalog;
+      : params.run.thinkingCatalog;
     modelThinkingCapability = prepareModelRunCapabilities(
       [thinkingCatalog, []],
-      [snapshot.provider, snapshot.model, snapshot.agentRuntime],
+      [params.provider, params.model, params.agentRuntime],
     ).modelThinkingCapability;
   }
   const enforceFinalTag =
-    !snapshot.run.skipProviderRuntimeHints &&
-    (snapshot.run.enforceFinalTag ||
-      isReasoningTagProvider(snapshot.provider, {
+    !params.run.skipProviderRuntimeHints &&
+    (params.run.enforceFinalTag ||
+      isReasoningTagProvider(params.provider, {
         config,
-        workspaceDir: snapshot.run.workspaceDir,
-        modelId: snapshot.model,
+        workspaceDir: params.run.workspaceDir,
+        modelId: params.model,
       }));
-  // Runtime policy keys may differ from session keys for direct-message scoped policy.
+  const modelHasVision = await resolveRunModelHasVision(params);
+  automation?.assertCurrent();
   return {
     ...embeddedContext,
-    ...senderContext,
-    ...buildReplyRunStateParams(snapshot.run),
-    providerReviewAcknowledgment: snapshot.run.providerReviewAcknowledgment,
-    permissionMode: snapshot.run.permissionMode,
-    sessionRoot: snapshot.run.sessionRoot,
-    agentDir: snapshot.run.agentDir,
+    providerReviewAcknowledgment: params.run.providerReviewAcknowledgment,
+    blindPrompt: params.run.blindPrompt,
+    agentDir: params.run.agentDir,
     config,
-    trustedInternalHandoff: snapshot.run.trustedInternalHandoff,
-    scheduledToolPolicy: snapshot.run.scheduledToolPolicy,
-    runtimePluginToolGrant: snapshot.run.runtimePluginToolGrant,
+    trustedInternalHandoff: params.run.trustedInternalHandoff,
+    scheduledToolPolicy,
+    ...(job
+      ? {
+          jobId: job.id,
+          ...(authProfile.authProfileIdSource === "user"
+            ? { allowAuthProfileFallback: false }
+            : {}),
+          scheduledRuntimeAuthority: job.runtimeAuthority,
+          scheduledRuntimeAuthorityRecoveryRequired: job.runtimeAuthorityRecoveryRequired === true,
+        }
+      : {}),
+    runtimePluginToolGrant: params.run.runtimePluginToolGrant,
     enforceFinalTag,
-    silentExpected: snapshot.run.silentExpected,
-    silentReplyPromptMode: snapshot.run.silentReplyPromptMode,
-    sourceReplyDeliveryMode: snapshot.run.sourceReplyDeliveryMode,
-    toolBindings: snapshot.run.toolBindings,
-    skillLibraryAuthoring: snapshot.run.skillLibraryAuthoring,
-    provider: snapshot.provider,
-    model: snapshot.model,
-    modelHasVision: await resolveRunModelHasVision(snapshot),
+    silentExpected: params.run.silentExpected,
+    silentReplyPromptMode: params.run.silentReplyPromptMode,
+    sourceReplyDeliveryMode: params.run.sourceReplyDeliveryMode,
+    toolBindings: params.run.toolBindings,
+    skillLibraryAuthoring: params.run.skillLibraryAuthoring,
+    provider: params.provider,
+    model: params.model,
+    modelHasVision,
     ...(modelThinkingCapability ? { modelThinkingCapability } : {}),
     requestedRouteResolution: "resolved" as const,
-    modelSelectionLocked: snapshot.run.modelSelectionLocked,
+    modelSelectionLocked: params.run.modelSelectionLocked,
     modelFallbackAvailability,
     modelFallbacksOverride,
     ...authProfile,
-    thinkLevel: snapshot.run.thinkLevel,
-    fastMode: snapshot.run.fastMode,
-    fastModeAutoOnSeconds: snapshot.run.fastModeAutoOnSeconds,
-    verboseLevel: snapshot.run.verboseLevel,
-    reasoningLevel: snapshot.run.reasoningLevel,
-    execOverrides: snapshot.run.execOverrides,
-    bashElevated: snapshot.run.bashElevated,
-    timeoutMs: snapshot.run.timeoutMs,
-    runTimeoutOverrideMs: snapshot.run.runTimeoutOverrideMs,
-    runId: snapshot.runId,
-    promptCacheKey: snapshot.promptCacheKey,
-    allowTransientCooldownProbe: snapshot.allowTransientCooldownProbe,
+    thinkLevel: params.run.thinkLevel,
+    thinkingExplicit: params.run.thinkingExplicit,
+    cyberAccessProgram: params.run.cyberAccessProgram,
+    fastMode: params.run.fastMode,
+    fastModeAutoOnSeconds: params.run.fastModeAutoOnSeconds,
+    verboseLevel: params.run.verboseLevel,
+    reasoningLevel: params.run.reasoningLevel,
+    execOverrides: params.run.execOverrides,
+    bashElevated: params.run.bashElevated,
+    timeoutMs: params.run.timeoutMs,
+    runTimeoutOverrideMs: params.run.runTimeoutOverrideMs,
+    runId: params.runId,
+    promptCacheKey: params.promptCacheKey,
+    allowTransientCooldownProbe: params.cooldownProbe?.allowTransientCooldownProbe,
+    releaseUnstartedProbe: params.cooldownProbe?.releaseUnstartedProbe,
   };
 }

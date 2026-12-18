@@ -1,4 +1,3 @@
-/** Production-private native session coordination for official harness plugins. */
 export {
   createNativeSessionBindingLifecycle,
   createNativeSessionBindingLifecycleV2,
@@ -16,17 +15,24 @@ export {
 } from "../agents/harness/native-session/binding-generation.js";
 export {
   prepareNativeSessionGenerationAuthority,
+  retainNativeSessionGenerationAuthority,
   reclaimNativeSessionGenerationWithAuthority,
   resolveNativeSessionBindingWithAuthority,
-  resolveNativeSessionBindingWithAuthorityV2,
+  resolvePreparedNativeSessionBinding,
   type NativeSessionGenerationOperationsV2,
+  type PreparedNativeSessionGenerationOperations,
+  type RetainedNativeSessionGenerationAuthority,
 } from "../agents/harness/native-session/binding-generation-authority.js";
 export { createNativeSessionInitializationOwner } from "../agents/harness/native-session/initialization.js";
 
 export {
   createNativeSessionBindingAuthority,
+  createNativeSessionBindingScope,
+  createPreparedNativeSessionBindingAuthority,
   combineNativeSessionBindingAuthority,
+  combinePreparedNativeSessionBindingAuthority,
   type NativeSessionBindingAuthority,
+  type PreparedNativeSessionBindingAuthority,
   type NativeSessionBindingWithCurrent,
 } from "../agents/harness/native-session/binding-authority.js";
 export {
@@ -34,3 +40,14 @@ export {
   wrapNativeSessionDeletionMutation,
   isNativeSessionDeletionUnresolved,
 } from "../agents/harness/native-session/deletion-participant.js";
+
+export {
+  type ContextHandoffRecord,
+  selectNativeSwitchHistory,
+  withContextHandoff,
+} from "../agents/harness/context-handoff.js";
+export {
+  createTranscriptModelProjector,
+  projectTranscriptForModel,
+  type TranscriptModelOptions,
+} from "../shared/transcript-model-context.js";

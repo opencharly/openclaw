@@ -5,18 +5,19 @@ import {
   getOwnedSessionTranscriptActor,
   SessionTranscriptWriterClaimReboundError,
 } from "../../config/sessions/transcript-write-context.js";
-import { trackAsyncWork } from "../../shared/async-work-scope.js";
 import type { OpenClawAgentDatabaseOptions } from "../../state/openclaw-agent-db.js";
-import { runOpenClawAgentWriteAdmission } from "../../state/openclaw-agent-write-admission.js";
+import type { RunToolUsageRecorder } from "../tool-usage-recorder.js";
 import type { SessionManagerCore } from "./session-manager-core.js";
 import {
   captureSessionManagerWriteAssertion,
+  runSessionManagerWrite,
   withSessionManagerWrite,
   type SessionManagerWriteAdmission,
 } from "./session-manager-write-admission.js";
 
 type SessionManagerActorAppendAdmission = {
   actor: SessionActor;
+  toolUsageRecorder?: RunToolUsageRecorder;
   options: OpenClawAgentDatabaseOptions;
   assertCurrent(): void;
 };
@@ -25,7 +26,6 @@ export type SessionManagerAppendAdmission =
   | SessionManagerActorAppendAdmission
   | SessionManagerWriteAdmission;
 
-/** Serialize preparation and view adoption without holding the actor's command FIFO. */
 export async function withSessionManagerAppend<T>(
   manager: Pick<SessionManagerCore, "getSessionTarget" | "getSessionId">,
   append: (admission?: SessionManagerAppendAdmission) => T | Promise<T>,
@@ -34,7 +34,6 @@ export async function withSessionManagerAppend<T>(
   const target = manager.getSessionTarget();
   const binding = !nativeMaintenance && target ? getOwnedSessionTranscriptActor(target) : undefined;
   if (!binding || !target || binding.actor.target.database.kind === "memory") {
-    // Released unbound SDK managers and the dedicated compaction transaction keep their owner.
     return withSessionManagerWrite(manager, append);
   }
   const { actor } = binding;
@@ -51,18 +50,13 @@ export async function withSessionManagerAppend<T>(
   };
   assertCurrent();
   const options = binding.database;
-  return trackAsyncWork(() =>
-    runOpenClawAgentWriteAdmission(
-      options,
-      () => {
-        assertCurrent();
-        return actor.withPhase(
-          "session-manager.append",
-          { assertCurrent, authorize: assertCurrent },
-          async () => append({ actor, options, assertCurrent }),
-        );
-      },
-      true,
-    ),
-  );
+  return runSessionManagerWrite(manager, () => {
+    assertCurrent();
+    return actor.withPhase(
+      "session-manager.append",
+      { assertCurrent, authorize: assertCurrent },
+      async () =>
+        append({ actor, options, assertCurrent, toolUsageRecorder: binding.toolUsageRecorder }),
+    );
+  });
 }

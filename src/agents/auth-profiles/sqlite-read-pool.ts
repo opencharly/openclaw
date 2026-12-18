@@ -12,23 +12,26 @@ import {
   enableNodeSqliteKyselyStatementCache,
 } from "../../infra/kysely-sync.js";
 import { isPathInside } from "../../infra/path-guards.js";
+import { registerProcessExitCleanup } from "../../infra/process-exit-cleanup.js";
 import type { SqliteAuthSchema } from "../../infra/sqlite-readonly-auth-schema.js";
 import { admitSqliteSchema } from "../../infra/sqlite-schema-facts.js";
-import { openSqliteReadOnlyDatabase } from "../../infra/sqlite-snapshot-source.js";
-import { readSqliteUserVersion } from "../../infra/sqlite-user-version.js";
-import {
-  registerSqliteCacheExitClose,
-  runInSqliteMaintenanceContext,
-} from "../../infra/sqlite-wal.js";
+import { runInDetachedAsyncContext } from "../../shared/detached-async-context.js";
 import { isArtifactPreservingStateRead } from "../../state/artifact-preserving-state-reads.js";
-import { OPENCLAW_AGENT_SCHEMA_VERSION } from "../../state/openclaw-agent-db-contract.js";
+import { assertSupportedAgentSchemaVersion } from "../../state/openclaw-agent-db-schema-read.js";
 import { OPENCLAW_SQLITE_BUSY_TIMEOUT_MS } from "../../state/openclaw-state-db-contract.js";
+
+export type AuthProfileReadDatabaseOpener = (
+  pathname: string,
+  options: { timeout: number },
+) => DatabaseSync;
 
 const AUTH_PROFILE_READ_HANDLE_CAP = 64;
 const AUTH_PROFILE_READ_IDLE_MS = 30 * 60_000;
 type AuthProfileReadHandle = {
   db: DatabaseSync;
+  identity: string | undefined;
   ready: boolean;
+  schemaVersion?: number;
   idleTimer?: ReturnType<typeof setTimeout>;
 };
 const authProfileReadDatabases = new Map<string, AuthProfileReadHandle>();
@@ -53,7 +56,6 @@ export function closeAuthProfileReadDatabase(databasePath: string): void {
   }
   clearTimeout(entry.idleTimer);
   entry.idleTimer = undefined;
-  // Failed closes remain owned so scoped disposal can retain the root and retry.
   authProfileReadDatabases.delete(pathname);
   if (authProfileReadDatabases.size === 0) {
     unregisterReadHandleExitClose?.();
@@ -61,7 +63,6 @@ export function closeAuthProfileReadDatabase(databasePath: string): void {
   }
 }
 
-/** Internal lifecycle close for scoped or all process-local pooled auth-profile readers. */
 export function closeAuthProfileReadPool(scope?: AuthProfileReadPoolCloseScope): void {
   if (scope?.kind === "database") {
     closeAuthProfileReadDatabase(scope.databasePath);
@@ -90,7 +91,7 @@ function armReadHandleIdleClose(pathname: string, entry: AuthProfileReadHandle):
     entry.idleTimer.refresh();
     return;
   }
-  const timer = runInSqliteMaintenanceContext(() =>
+  const timer = runInDetachedAsyncContext(() =>
     setTimeout(() => {
       if (authProfileReadDatabases.get(pathname) !== entry || entry.idleTimer !== timer) {
         return;
@@ -98,7 +99,6 @@ function armReadHandleIdleClose(pathname: string, entry: AuthProfileReadHandle):
       try {
         closeAuthProfileReadDatabase(pathname);
       } catch (error) {
-        // Retain native custody and retry at the same bounded idle interval.
         timer.refresh();
         process.emitWarning(`Failed to close idle auth profile reader: ${String(error)}`, {
           type: "AuthProfileReadPoolError",
@@ -121,19 +121,34 @@ export function isMissingDatabasePath(pathname: string): boolean {
 
 export function acquireAuthProfileReadDatabase(
   pathname: string,
+  openReadOnlyDatabase: AuthProfileReadDatabaseOpener,
   schema?: SqliteAuthSchema,
+  expectedIdentity?: string,
 ): { status: "missing" } | { status: "unreadable" } | { status: "readable"; db: DatabaseSync } {
   const resolvedPath = path.resolve(pathname);
   if (isDeletedAgentDatabasePath(resolvedPath)) {
     return { status: "missing" };
   }
   const inspection = isArtifactPreservingStateRead("agent", resolvedPath);
-  if (!inspection && schema && schema.userVersion > OPENCLAW_AGENT_SCHEMA_VERSION) {
-    closeAuthProfileReadDatabase(resolvedPath);
-    return { status: "unreadable" };
-  }
   const cached = inspection ? undefined : authProfileReadDatabases.get(resolvedPath);
-  if (cached?.ready && cached.db.isOpen) {
+  if (
+    cached?.ready &&
+    cached.db.isOpen &&
+    (expectedIdentity === undefined || cached.identity === expectedIdentity)
+  ) {
+    if (schema && schema.userVersion !== cached.schemaVersion) {
+      try {
+        admitSqliteSchema(cached.db);
+        cached.schemaVersion = assertSupportedAgentSchemaVersion(
+          cached.db,
+          resolvedPath,
+          schema.userVersion,
+        );
+      } catch {
+        closeAuthProfileReadDatabase(resolvedPath);
+        return { status: "unreadable" };
+      }
+    }
     authProfileReadDatabases.delete(resolvedPath);
     authProfileReadDatabases.set(resolvedPath, cached);
     armReadHandleIdleClose(resolvedPath, cached);
@@ -142,8 +157,6 @@ export function acquireAuthProfileReadDatabase(
   if (cached) {
     closeAuthProfileReadDatabase(resolvedPath);
   }
-  // A failed candidate close must be retried before another handle is opened.
-  // This bounds custody to the pool plus one unadmitted candidate.
   for (const [pendingPath, entry] of inspection ? [] : authProfileReadDatabases) {
     if (!entry.ready) {
       closeAuthProfileReadDatabase(pendingPath);
@@ -151,36 +164,29 @@ export function acquireAuthProfileReadDatabase(
   }
   let db: DatabaseSync;
   try {
-    db = openSqliteReadOnlyDatabase(resolvedPath, {
+    db = openReadOnlyDatabase(resolvedPath, {
       timeout: OPENCLAW_SQLITE_BUSY_TIMEOUT_MS,
     });
   } catch {
     return isMissingDatabasePath(resolvedPath) ? { status: "missing" } : { status: "unreadable" };
   }
-  const candidate: AuthProfileReadHandle = { db, ready: false };
+  const candidate: AuthProfileReadHandle = { db, identity: expectedIdentity, ready: false };
   if (!inspection) {
     authProfileReadDatabases.set(resolvedPath, candidate);
-    unregisterReadHandleExitClose ??= registerSqliteCacheExitClose(closeAuthProfileReadPool);
+    unregisterReadHandleExitClose ??= registerProcessExitCleanup(closeAuthProfileReadPool);
     armReadHandleIdleClose(resolvedPath, candidate);
   }
   let readable = false;
   try {
     enableNodeSqliteKyselyStatementCache(db);
-    if (inspection) {
-      readable = readSqliteUserVersion(db) <= OPENCLAW_AGENT_SCHEMA_VERSION;
-    } else if (schema) {
-      readable = true;
-    } else {
-      admitSqliteSchema(db, (version) => {
-        if (version > OPENCLAW_AGENT_SCHEMA_VERSION) {
-          throw new Error("Auth profile database uses a newer agent schema");
-        }
-      });
-      readable = true;
-    }
-  } catch {
-    // Invalid readers are disposed below, where native close failures propagate.
-  }
+    admitSqliteSchema(db);
+    candidate.schemaVersion = assertSupportedAgentSchemaVersion(
+      db,
+      resolvedPath,
+      schema?.userVersion,
+    );
+    readable = true;
+  } catch {}
   const closeCandidate = () =>
     inspection ? db.close() : closeAuthProfileReadDatabase(resolvedPath);
   if (!readable) {

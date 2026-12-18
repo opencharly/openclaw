@@ -5,36 +5,38 @@ import {
   rollbackAgentHarnessSessionEntryLifecycle,
   rollbackPluginOwnedSessionEntryLifecycle,
 } from "../../config/sessions/session-accessor.js";
+import { captureMemoryExactSessionReader } from "../../config/sessions/session-accessor.memory-exact-read.js";
 import { retainPreparedSessionEntryPredicate } from "../../config/sessions/session-accessor.sqlite-entry-cache-publication-state.js";
 import { resolveSqliteSessionKey } from "../../config/sessions/session-accessor.sqlite-scope-helpers.js";
-import { sessionInitializationFingerprint } from "../../config/sessions/session-entry-read-revision.js";
+import { captureSessionActorStorageOwner } from "../../config/sessions/session-actor-storage-binding.js";
 import {
   readSessionEntryReadOnlyInWorker,
   withSessionEntryReadOnlyInWorker,
 } from "../../config/sessions/session-entry-read-runtime.js";
-import { captureIncognitoSessionSource } from "../../config/sessions/session-incognito-binding.js";
 import { sessionEntryCommitGuardOptions } from "../../config/sessions/session-source-authority.js";
 import type { SessionAcpMeta, SessionEntry } from "../../config/sessions/types.js";
+import { copyMutableSessionEntry } from "../../plugin-sdk/session-store-runtime-internal.js";
+import {
+  isSessionControllerWorkActive,
+  runSessionMutation,
+} from "../../sessions/session-controller.lifecycle.js";
 import {
   captureSessionInitializationOwner,
   createSessionInitialization,
 } from "../../sessions/session-initialization.js";
-import {
-  isSessionWorkAdmissionActive,
-  runExclusiveSessionLifecycleMutation,
-} from "../../sessions/session-lifecycle-admission.js";
 import { getPluginRuntimeGatewayRequestScope } from "./gateway-request-scope.js";
 import type { PluginRuntime } from "./types.js";
 
 export async function createRuntimeSessionEntry(
   params: Parameters<PluginRuntime["agent"]["session"]["createSessionEntry"]>[0],
 ): Promise<Awaited<ReturnType<PluginRuntime["agent"]["session"]["createSessionEntry"]>>> {
-  const source = captureIncognitoSessionSource({ sessionKey: params.key, agentId: params.agentId });
   const creationOwner = captureSessionInitializationOwner(
     "agentHarnessId" in params.initialEntry ? params.initialEntry.agentHarnessId : undefined,
   );
-  // Session creation stays behind the canonical Gateway lifecycle boundary while
-  // keeping that heavier runtime out of plugin discovery and cold startup.
+  const source = captureSessionActorStorageOwner(
+    { sessionKey: params.key, agentId: params.agentId },
+    { assertCurrent: creationOwner.assertCurrent, authorize: creationOwner.assertCurrent },
+  );
   const [
     { createGatewaySession },
     { resolveGatewaySessionStoreTargetInWorker },
@@ -56,13 +58,12 @@ export async function createRuntimeSessionEntry(
   type CreatedContext = Parameters<
     NonNullable<Parameters<typeof createGatewaySession>[0]["afterCreate"]>
   >[0];
-  const selectedActor = source && !("kind" in source) ? source.actor : source;
-  const target = selectedActor
+  const target = source
     ? {
-        agentId: selectedActor.agentId,
-        canonicalKey: resolveSqliteSessionKey(params.key, selectedActor.agentId),
-        storeKeys: [resolveSqliteSessionKey(params.key, selectedActor.agentId)],
-        storePath: selectedActor.path,
+        agentId: source.agentId,
+        canonicalKey: resolveSqliteSessionKey(params.key, source.agentId),
+        storeKeys: [resolveSqliteSessionKey(params.key, source.agentId)],
+        storePath: source.path,
       }
     : await resolveGatewaySessionStoreTargetInWorker({
         cfg: params.cfg,
@@ -120,13 +121,12 @@ export async function createRuntimeSessionEntry(
   };
   const identities = new Set([target.canonicalKey, ...target.storeKeys]);
   const create = () =>
-    runExclusiveSessionLifecycleMutation("plugin-create", {
+    runSessionMutation({
+      diagnosticLabel: "plugin-create",
       scope: target.storePath,
       identities,
       prepare: async () => {
-        // Activate the mutation fence before checking admission state. New work
-        // then queues, while pre-existing work makes creation fail without interruption.
-        if (isSessionWorkAdmissionActive(target.storePath, identities)) {
+        if (isSessionControllerWorkActive(target.storePath, identities)) {
           throw new Error(
             `Session "${target.canonicalKey}" is still active; retry creation later.`,
           );
@@ -169,7 +169,11 @@ export async function createRuntimeSessionEntry(
           rollbackExpectedEntry = structuredClone(callbackContext.entry);
           const captured = callbackContext;
           const expected = rollbackExpectedEntry;
-          if (!source) {
+          const memory = captureMemoryExactSessionReader({
+            sessionKey: captured.key,
+            storePath: captured.storePath,
+          });
+          if (!memory) {
             await withSessionEntryReadOnlyInWorker(
               {
                 sessionKey: captured.key,
@@ -210,24 +214,11 @@ export async function createRuntimeSessionEntry(
               } else {
                 creationOwner.assertCurrent();
               }
-              const selected = captureIncognitoSessionSource({
-                sessionKey: captured.key,
-                storePath: captured.storePath,
-              });
-              // This synchronous guard also runs immediately before external policy injection.
-              const current = selected
-                ? "kind" in selected
-                  ? undefined
-                  : selected.actor.sessions.readSharing(captured.key)?.entry
-                : initializationEntry;
-              if (!selected && !initializationReceipt?.isCurrent()) {
+              const current = memory ? memory.read(captured.key) : initializationEntry;
+              if (!memory && !initializationReceipt?.isCurrent()) {
                 throw new Error(`Session initialization owner changed: ${captured.key}`);
               }
-              const matches =
-                selected && !("kind" in selected)
-                  ? selected.actor.sessions.readInitializationFingerprint(captured.key) ===
-                    sessionInitializationFingerprint(expected)
-                  : true;
+              const matches = memory ? isDeepStrictEqual(current, expected) : true;
               if (
                 deleted
                   ? current !== undefined
@@ -391,8 +382,6 @@ export async function createRuntimeSessionEntry(
               throw new Error(result.error.message);
             }
             if (result.postCommit.status === "failed") {
-              // Plugin initialization owns guarded rollback and recovery. Do not
-              // finalize an initializationPending row whose callback failed.
               throw result.postCommit.error;
             }
             created = result;
@@ -437,14 +426,13 @@ export async function createRuntimeSessionEntry(
               );
             }
             finalEntry = finalized;
-            // Readiness COMMIT seals creation authority, even if its publication throws.
             initialization?.close();
           }
           return {
             key: created.key,
             agentId: created.agentId,
             sessionId: finalEntry.sessionId,
-            entry: finalEntry,
+            entry: copyMutableSessionEntry(finalEntry),
           };
         } catch (error) {
           if (!callbackContext) {
@@ -463,8 +451,6 @@ export async function createRuntimeSessionEntry(
             throw error;
           }
           try {
-            // Delete only the untouched row created for this callback. A concurrent
-            // claimant changes the snapshot and must survive failed initialization.
             let expectedEntry = rollbackExpectedEntry ?? callbackContext.entry;
             if (acpInitial && !rollbackExpectedEntry) {
               const currentEntry = await readSessionEntryReadOnlyInWorker({
@@ -488,8 +474,6 @@ export async function createRuntimeSessionEntry(
                 storeKeys: [callbackContext.key],
               },
             };
-            // Locked rows require owner-specific rollback capabilities. Unlocked
-            // initializers stay on the ordinary guarded lifecycle deletion path.
             const rollback = async () =>
               expectedEntry.modelSelectionLocked === true
                 ? expectedEntry.agentHarnessId
@@ -529,7 +513,5 @@ export async function createRuntimeSessionEntry(
         }
       },
     });
-  return source && !("kind" in source)
-    ? source.actor.sessions.withSharedState(create)
-    : await create();
+  return await create();
 }

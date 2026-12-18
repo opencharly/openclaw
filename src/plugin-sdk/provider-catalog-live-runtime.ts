@@ -1,5 +1,7 @@
 import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
+import { omitNullRequestHeaders } from "../../packages/llm-core/src/utils/request-headers.js";
 import { resolveProviderRequestHeaders } from "../agents/provider-request-config.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type {
   ProviderCatalogContext,
   ProviderCatalogOutcome,
@@ -29,6 +31,7 @@ import {
   runLiveProviderCatalog,
 } from "./provider-catalog-live-outcome.internal.js";
 import {
+  applyProviderManifestModelDefaults,
   buildSingleProviderApiKeyCatalog,
   type ManifestProviderCatalogEntry,
 } from "./provider-catalog-shared.js";
@@ -61,6 +64,7 @@ export type {
 export { clearLiveCatalogCacheForTests } from "./provider-catalog-shared.js";
 export {
   buildOpenAICompatibleLiveModels,
+  readEligibleOpenAICompatibleLiveModelId,
   readLiveModelCatalogBooleanField,
   readLiveModelCatalogPositiveSafeIntegerField,
   readLiveModelCatalogStringField,
@@ -77,6 +81,17 @@ export type {
   UpstreamProviderCatalogModel,
 } from "./provider-catalog-live-normalize.internal.js";
 
+export type {
+  BundledModelIdentityFacts,
+  BundledModelIdentityLookup,
+} from "../agents/bundled-model-identity-facts.js";
+
+export async function loadBundledModelIdentityFactsResolver() {
+  const { createBundledModelIdentityFactsResolver } =
+    await import("../agents/bundled-model-identity-facts.js");
+  return createBundledModelIdentityFactsResolver();
+}
+
 export type BuildLiveModelProviderConfigParams<T extends ModelDefinitionConfig> =
   FetchLiveProviderModelIdsParams & {
     discoveryMode?: "strict";
@@ -84,41 +99,24 @@ export type BuildLiveModelProviderConfigParams<T extends ModelDefinitionConfig> 
     models: readonly T[];
     ttlMs?: number;
     cacheKeyParts?: readonly unknown[];
-    /**
-     * Provider-owned projection for catalogs that publish richer metadata than model ids.
-     * Defaults to the shared chat classifier, which keeps unfamiliar listed chat models.
-     */
     projectRows?: LiveModelRowProjection<T>;
-    /** Retry a rejected authenticated catalog request against the provider's public catalog. */
     fallbackToAnonymousOnUnauthorized?: boolean;
   };
 
 export type OpenAICompatibleModelDiscoveryOptions = {
   authentication?: "none";
-  /** Fixed endpoint used only while the effective inference base remains canonical. */
   endpointUrl?: {
     url: string;
     requireBaseUrl: string;
   };
-  /** Relative path appended to the effective provider base URL. Defaults to `models`. */
   endpointPath?: string;
-  /** Provider-specific response row selector when the response is not `{ data: [] }`. */
   readRows?: FetchLiveProviderModelRowsParams["readRows"];
-  /** Provider-owned projection when the conservative OpenAI-compatible projection is insufficient. */
   projectRows?: LiveModelRowProjection;
-  /** Live catalog request timeout. Defaults to 5 seconds. */
   timeoutMs?: number;
-  /** Successful live catalog cache lifetime. Defaults to 60 seconds. */
   ttlMs?: number;
-  /** Provider-specific authorization headers for non-Bearer model-list APIs. */
   buildRequestHeaders?: FetchLiveProviderModelRowsParams["buildRequestHeaders"];
-  /**
-   * Gate for discovered ids the manifest does not already publish. Providers
-   * whose request shaping is model-version specific use this to drop models
-   * they cannot yet shape, so discovery never surfaces a selectable model that
-   * would build an invalid request. Manifest-published ids bypass it.
-   */
   acceptUnknownModel?: (params: { id: string; record: Record<string, unknown> }) => boolean;
+  unknownModelChatEvidence?: "unlikely";
 };
 
 export type BuildOpenAICompatibleProviderCatalogParams = {
@@ -126,6 +124,7 @@ export type BuildOpenAICompatibleProviderCatalogParams = {
   providerId: string;
   providerAliases?: readonly string[];
   buildProvider: () => ModelProviderConfig | Promise<ModelProviderConfig>;
+  manifestModelDefaults?: ProviderCatalogContext["manifestModelDefaults"];
   allowExplicitBaseUrl?: boolean;
   modelDiscovery?: OpenAICompatibleModelDiscoveryOptions;
   discoveryMode?: "strict";
@@ -141,8 +140,6 @@ function matchesProviderCatalogScope(
   );
 }
 
-// The id selector decides which rows are models and what they are called; the
-// shared classifier then drops non-chat rows and enriches catalogued ids.
 function projectSelectedLiveModelRows(
   readModelId: (row: unknown) => string | undefined,
 ): LiveModelRowProjection {
@@ -163,6 +160,7 @@ async function projectCachedLiveModelRows<T extends ModelDefinitionConfig>(
   },
 ): Promise<readonly T[]> {
   const load = async (requestAuth: { apiKey?: string; discoveryApiKey?: string }) => {
+    let projected: readonly T[] | undefined;
     const rows = await getCachedLiveProviderModelRows({
       ...params,
       ...requestAuth,
@@ -171,11 +169,12 @@ async function projectCachedLiveModelRows<T extends ModelDefinitionConfig>(
         requestAuth.discoveryApiKey === params.discoveryApiKey
           ? params.cacheKeyParts
           : undefined,
-      shouldCacheRows: (candidateRows) =>
-        params.projectRows(candidateRows, params.fallback).length > 0 ||
-        params.discoveryMode === "strict",
+      shouldCacheRows: (candidateRows) => {
+        projected = params.projectRows(candidateRows, params.fallback);
+        return projected.length > 0 || params.discoveryMode === "strict";
+      },
     });
-    return params.projectRows(rows, params.fallback);
+    return projected ?? params.projectRows(rows, params.fallback);
   };
 
   try {
@@ -214,8 +213,6 @@ export async function buildLiveModelProviderConfig<T extends ModelDefinitionConf
         ]
       : params.cacheKeyParts;
   try {
-    // The authenticated listing owns model existence; static rows only enrich
-    // listed ids, so unfamiliar chat models appear without a release.
     const models = await projectCachedLiveModelRows<ModelDefinitionConfig>({
       ...params,
       cacheKeyParts,
@@ -231,8 +228,6 @@ export async function buildLiveModelProviderConfig<T extends ModelDefinitionConf
     if (params.discoveryMode === "strict") {
       throw error;
     }
-    // Live model catalogs are advisory. Keep provider-owned static rows visible
-    // when discovery is unavailable or the provider returns an unexpected body.
   }
   return fallback;
 }
@@ -242,7 +237,6 @@ type UpstreamProviderCatalogRequest = Pick<
   "apiKey" | "discoveryApiKey" | "fetchGuard" | "signal"
 >;
 
-/** Keeps one provider's public metadata snapshot separate from per-call discovery credentials. */
 export function createUpstreamProviderCatalog(params: {
   providerId: string;
   seed: ProviderCatalogSnapshot;
@@ -257,7 +251,6 @@ export function createUpstreamProviderCatalog(params: {
   starterModelAuditContext: string;
   isStaticEntryActive: (entry: ReturnType<ProviderCatalogSnapshot["get"]>) => boolean;
   decorateModel?: Parameters<typeof projectUpstreamProviderCatalogSnapshot>[0]["decorateModel"];
-  /** Selects listed models from account rows. Defaults to active entries in the snapshot. */
   projectRows?: (
     rows: readonly unknown[],
     snapshot: ProviderCatalogSnapshot,
@@ -265,16 +258,16 @@ export function createUpstreamProviderCatalog(params: {
 }) {
   let snapshot = params.seed;
   const projectRows = params.projectRows ?? projectProviderCatalogSnapshotRows;
-  // Discovery identifies the client the same way inference does; the attribution
-  // owner decides which providers and endpoints receive those headers.
   const buildRequestHeaders = (ctx: LiveModelCatalogHeaderContext): HeadersInit => ({
-    ...resolveProviderRequestHeaders({
-      provider: params.providerId,
-      api: params.providerConfig.api,
-      baseUrl: params.providerConfig.baseUrl,
-      capability: "llm",
-      transport: "http",
-    }),
+    ...omitNullRequestHeaders(
+      resolveProviderRequestHeaders({
+        provider: params.providerId,
+        api: params.providerConfig.api,
+        baseUrl: params.providerConfig.baseUrl,
+        capability: "llm",
+        transport: "http",
+      }),
+    ),
     ...buildDefaultLiveModelCatalogHeaders(ctx),
   });
   const buildStaticProvider = (apiKey?: string): ModelProviderConfig => ({
@@ -339,11 +332,7 @@ export function createUpstreamProviderCatalog(params: {
       }
       try {
         await refreshMetadata(request);
-      } catch {
-        // Metadata failure retains the last snapshot; account discovery below
-        // remains strict and must still report its own failure or empty result.
-      }
-      // Refresh lifecycle before deriving fallback rows, even when advertising fails.
+      } catch {}
       return await buildLiveModelProviderConfig({
         discoveryMode: "strict",
         providerId: params.providerId,
@@ -399,6 +388,7 @@ function prepareOpenAICompatibleLiveModelDiscovery(
     ...(params.apiKey ? { apiKey: params.apiKey } : {}),
   };
   const acceptUnknownModel = params.modelDiscovery?.acceptUnknownModel;
+  const unknownModelChatEvidence = params.modelDiscovery?.unknownModelChatEvidence;
   const endpoint = params.modelDiscovery?.endpointUrl
     ? resolveFixedLiveModelDiscoveryEndpoint(fallback.baseUrl, params.modelDiscovery.endpointUrl)
     : resolveLiveModelDiscoveryEndpoint(
@@ -435,7 +425,12 @@ function prepareOpenAICompatibleLiveModelDiscovery(
     projectRows:
       params.modelDiscovery?.projectRows ??
       ((rows, fallbackProvider) =>
-        buildOpenAICompatibleLiveModels(rows, fallbackProvider, acceptUnknownModel)),
+        buildOpenAICompatibleLiveModels(
+          rows,
+          fallbackProvider,
+          acceptUnknownModel,
+          unknownModelChatEvidence,
+        )),
   } satisfies BuildLiveModelProviderConfigParams<ModelDefinitionConfig>;
   return { kind: "live" as const, request, profileId: auth.profileId };
 }
@@ -494,7 +489,6 @@ export async function buildOpenAICompatibleLiveProviderCatalog(
     : await run();
 }
 
-/** Builds the shared authenticated live/static hooks for an ordered provider family. */
 export function buildOpenAICompatibleProviderFamilyCatalog(params: {
   credentialProviderId: string;
   entries: readonly ManifestProviderCatalogEntry[];
@@ -563,7 +557,7 @@ export async function buildOpenAICompatibleProviderCatalog(
   if (!result || !("provider" in result)) {
     return result;
   }
-  return await buildOpenAICompatibleLiveProviderCatalog({
+  const catalog = await buildOpenAICompatibleLiveProviderCatalog({
     providerId: params.providerId,
     providerConfig: result.provider,
     apiKey: auth.apiKey,
@@ -573,4 +567,52 @@ export async function buildOpenAICompatibleProviderCatalog(
     signal: params.ctx.signal,
     discoveryMode: params.discoveryMode,
   });
+  if (!params.manifestModelDefaults || !catalog || !("provider" in catalog)) {
+    return catalog;
+  }
+  return {
+    ...catalog,
+    provider: applyProviderManifestModelDefaults(catalog.provider, params.manifestModelDefaults),
+  };
+}
+
+export async function resolveRecommendedStarterModel(params: {
+  providerId: string;
+  config: OpenClawConfig;
+  endpoint: string;
+  apiKey: string;
+  auditContext: string;
+  fetchGuard?: LiveModelCatalogFetchGuard;
+  signal?: AbortSignal;
+}): Promise<string | undefined> {
+  const [
+    { isRemoteModelCatalogRefreshEnabled },
+    { refreshRemoteModelCatalog },
+    { readRemoteModelCatalogProviderRecommendations },
+  ] = await Promise.all([
+    import("../model-catalog/remote-config.js"),
+    import("../model-catalog/remote-refresh.js"),
+    import("../model-catalog/remote-overlay.js"),
+  ]);
+  if (!isRemoteModelCatalogRefreshEnabled(params.config)) {
+    return undefined;
+  }
+  const [served] = await Promise.all([
+    fetchLiveProviderModelIds({
+      providerId: params.providerId,
+      endpoint: params.endpoint,
+      discoveryApiKey: params.apiKey,
+      fetchGuard: params.fetchGuard,
+      signal: params.signal,
+      auditContext: params.auditContext,
+    }),
+    refreshRemoteModelCatalog({ config: params.config, signal: params.signal }),
+  ]);
+  const providerId = normalizeProviderId(params.providerId);
+  const recommended = await readRemoteModelCatalogProviderRecommendations(
+    params.config,
+    providerId,
+  );
+  const modelId = recommended?.find((id) => served.includes(id));
+  return modelId ? `${providerId}/${modelId}` : undefined;
 }

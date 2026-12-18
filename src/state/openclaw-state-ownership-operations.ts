@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import { requireNativeDatabaseFile } from "../infra/database-engine/physical-facts.js";
 import {
   acquireStateDatabaseSchemaLease,
   assertStateDatabaseAccessAllowed,
@@ -10,7 +10,8 @@ import {
   getNodeSqliteKysely,
 } from "../infra/kysely-sync.js";
 import { openNodeSqliteDatabase } from "../infra/node-sqlite.js";
-import { assertSqliteIntegrity } from "../infra/sqlite-integrity.js";
+import type { EngineConnection } from "../infra/sql-connection.js";
+import { isPostgresSqlConnection } from "../infra/sql-connection.js";
 import {
   OpenClawStateOwnershipMetadataError,
   runWithSqliteCleanup,
@@ -50,7 +51,7 @@ function requireOwnershipCheckpoint(
 }
 
 function claimOwnershipRow(
-  database: DatabaseSync,
+  database: EngineConnection,
   databasePath: string,
   managerId: string,
   repairMalformed: boolean,
@@ -107,10 +108,12 @@ function repairMalformedOwnershipClaim(
   assertStateDatabaseAccessAllowed(databasePath);
   const existing = openClawStateDatabaseCache.getOpenClawStateDatabaseIfOpenAtPath(databasePath);
   const database = existing?.db ?? openNodeSqliteDatabase(databasePath);
+  if (isPostgresSqlConnection(database)) {
+    requireNativeDatabaseFile("postgres", "repair");
+  }
   let walMaintenance: SqliteWalMaintenance | undefined;
   try {
     database.exec(`PRAGMA busy_timeout = ${OPENCLAW_SQLITE_BUSY_TIMEOUT_MS};`);
-    assertSqliteIntegrity(database, databasePath);
     assertOpenClawStateDatabaseForMaintenance(database, { pathname: databasePath });
     walMaintenance =
       existing?.walMaintenance ??
@@ -144,7 +147,6 @@ function repairMalformedOwnershipClaim(
   }
 }
 
-/** Claim durable shared-state write ownership for the active external supervisor. */
 export function claimOpenClawStateOwnership(
   managerId: string,
   options: OpenClawStateOwnershipOptions = {},
@@ -156,7 +158,6 @@ export function claimOpenClawStateOwnership(
     );
   }
   const normalizedManagerId = normalizeOpenClawStateManagerId(managerId);
-  // Changing cached write authority needs exclusive custody through commit and checkpoint.
   const lease = acquireStateDatabaseSchemaLease(resolveDatabasePath(options), {
     busyTimeoutMs: 0,
   });

@@ -1,45 +1,49 @@
 import { expectDefined } from "@openclaw/normalization-core";
-import {
-  normalizeLowercaseStringOrEmpty,
-  normalizeOptionalString,
-} from "@openclaw/normalization-core/string-coerce";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import type {
   SessionOwnerSessionCount,
   SessionsListParams,
 } from "../../packages/gateway-protocol/src/index.js";
-import { listAgentIds } from "../agents/agent-scope-config.js";
-import type { ModelCatalogEntry } from "../agents/model-catalog.js";
+import { SessionRunStatusSchema } from "../../packages/gateway-protocol/src/schema/sessions-row.js";
+import type { ModelCatalogEntry } from "../agents/model-catalog.types.js";
 import { resolveSessionModelIdentityRef } from "../agents/session-model-ref.js";
-import { buildGroupDisplayName } from "../config/sessions/group-display.js";
 import {
   MAX_SESSION_PARTICIPANTS,
+  resolveSessionCreatorActor,
   sessionCreatorProfileId,
 } from "../config/sessions/session-entry-provenance.js";
-import { isPinnableSessionEntry } from "../config/sessions/session-pin-policy.js";
 import type { SessionEntry } from "../config/sessions/types.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { normalizeAgentId } from "../routing/session-key.js";
 import { formatAgentRuntimeLabel } from "../shared/agent-runtime-display.js";
 import { sessionActivityTimestamp } from "../shared/session-activity-timestamp.js";
 import { formatGoalSummary } from "../shared/session-goal-display.js";
-import { isSessionRunActive } from "../shared/session-run-state.js";
-import { normalizeSessionSearchText } from "../shared/session-search-text.js";
-import type { SessionActivityPulse, SessionOwnerFacetIdentity } from "../shared/session-types.js";
-import type { SynchronousWork } from "../shared/synchronous-work.js";
-import { sessionDeliveryChannel, sessionDeliveryOrigin } from "../utils/delivery-context.read.js";
+import { isSessionRunStateActive } from "../shared/session-run-state.js";
+import {
+  normalizeSessionSearchLiteral,
+  normalizeSessionSearchTitleFromLiteral,
+} from "../shared/session-search-text.js";
+import type {
+  SessionActivityPulse,
+  SessionAgentActivity,
+  SessionOwnerFacetIdentity,
+} from "../shared/session-types.js";
+import { deriveSessionUnread } from "../shared/session-unread.js";
 import { readPreparedGatewayModelCatalogMetadata } from "./server-model-catalog-view.js";
 import {
   projectSessionOwner,
-  projectSessionProfileInvolvement,
   addSessionOwnerFacetIdentity,
   sortSessionOwnerFacet,
-  projectSessionParticipants,
-  projectSessionParticipant,
+  resolveSessionProfileId,
   projectSessionPeople,
   projectSessionPeopleFacet,
   resolveSessionListProfileReference,
 } from "./session-identity-projection.js";
-import type { SessionEntryPair } from "./session-list-order.js";
+import type { SessionEntryPair, SessionPinRank } from "./session-list-order.js";
+import {
+  addSessionListSearchModelFields,
+  resolveSessionListSearchDisplayName,
+} from "./session-list-search-fields.js";
 import type {
   SessionListModelFactsLookup,
   SessionListTargetLookup,
@@ -54,6 +58,7 @@ import {
   isFinitePositiveTimestamp,
   matchesSessionArchiveFilter,
   resolveSessionChildOwners,
+  sidebarChildPlacement,
 } from "./session-utils-core.js";
 import {
   resolveGatewaySessionDisplayName,
@@ -62,15 +67,19 @@ import {
   projectGatewaySessionActiveRun,
   resolveGatewaySessionGoal,
 } from "./session-utils-display.js";
-import { isGroupOrChannelDisplaySession, parseGroupKey } from "./session-utils-store.js";
 import type { SessionListModelCatalog, SessionsListResult } from "./session-utils.types.js";
 
 export type SessionListFilteredEntries = {
   entries: SessionEntryPair[];
   ownerEntries: SessionEntryPair[];
+  totalCount: number;
   ownerFacet: SessionOwnerFacetIdentity[];
   ownerSessionCounts?: SessionOwnerSessionCount[];
+  unreadAgentIds?: string[];
+  agentActivity?: SessionsListResult["agentActivity"];
+  ownerSessionProfiles?: ReadonlyMap<string, string>;
   people?: SessionsListResult["people"];
+  peopleCandidates?: ReadonlyMap<string, NonNullable<SessionsListResult["people"]>[number]>;
   peopleIncomplete?: boolean;
   peopleSessionCount?: number;
   activityExpiresAt?: number;
@@ -80,7 +89,6 @@ export type SessionListFilteredEntries = {
 
 export type SessionEntrySelection = Omit<SessionListFilteredEntries, "ownerEntries"> & {
   ownerCount: number;
-  totalCount: number;
   limitApplied?: number;
   offset: number;
   nextOffset: number | null;
@@ -88,71 +96,124 @@ export type SessionEntrySelection = Omit<SessionListFilteredEntries, "ownerEntri
 };
 
 export type SessionListFilterParams = {
+  pageOnly?: boolean;
   cfg: OpenClawConfig;
-  entries: Iterable<SessionEntryPair>;
+  entries: (archived: SessionsListParams["archived"]) => Iterable<SessionEntryPair>;
   entriesSorted?: boolean;
+  sharedPinRank?: SessionPinRank;
+  agentScoped?: boolean;
+  personalPinRank?: SessionPinRank;
+  personalPins?: ReadonlyMap<string, number>;
   getTarget: SessionListTargetLookup;
+  agentReplyFor?: (key: string) => SessionAgentActivity["reply"];
   getModelFacts?: SessionListModelFactsLookup;
+  modelSearchMayMatch?: (search: string) => boolean;
   modelCatalog?: SessionListModelCatalog | ModelCatalogEntry[];
   opts: SessionsListParams;
   now: number;
   userProfileIdentityById?: Map<string, SessionActorProfileIdentity | undefined>;
-  configuredAgentIds?: ReadonlySet<string>;
+  configuredAgentIds: ReadonlySet<string>;
   identityNames?: ReadonlyMap<string, string>;
   getRowContext: SessionListRowContextProvider;
-  entryFilter?: (key: string, entry: SessionEntry) => boolean;
+  entryFilter?: (
+    key: string,
+    entry: SessionEntry,
+    target: NonNullable<ReturnType<SessionListTargetLookup>>,
+  ) => boolean;
   restrictProfileReferences?: boolean;
+  viewerProfileId?: string;
   involvingActorId?: string;
   ownerFirstActorId?: string;
   projectActiveRun?: SessionListActiveRunProjector;
-  shouldYield?: () => boolean;
+  subagentViewFor?: (
+    key: string,
+    includeDisplayDeadline?: boolean,
+  ) => { view: NonNullable<SessionsListParams["subagentView"]>; expiresAt: number } | undefined;
+  involvementKeys: (profileId: string, personal: boolean) => ReadonlySet<string>;
+  profileIndex?: {
+    activityFacetRevision: object;
+    references: (
+      reference: string,
+      visible: (pair: SessionEntryPair) => boolean,
+    ) => Iterable<SessionEntryPair>;
+    entries: (profileId: string) => Iterable<SessionEntryPair>;
+  };
+  profilePass?: { kind: "facets" } | { kind: "rows"; id: string | undefined };
+  collectPeopleCandidates?: boolean;
 };
 
-function resolveSessionListSearchDisplayName(
-  key: string,
-  entry?: SessionEntry,
-): string | undefined {
-  if (entry?.displayName) {
-    return entry.displayName;
-  }
-  const parsed = parseGroupKey(key);
-  const channel = sessionDeliveryChannel(entry) ?? parsed?.channel;
-  if (isGroupOrChannelDisplaySession(entry, parsed) && channel) {
-    return buildGroupDisplayName({
-      provider: channel,
-      subject: entry?.subject,
-      groupChannel: entry?.groupChannel,
-      space: entry?.space,
-      id: parsed?.id,
-      key,
-    });
-  }
-  return entry?.label ?? sessionDeliveryOrigin(entry)?.label;
-}
-
-function addSessionListSearchModelFields(
-  fields: Array<string | undefined>,
-  identity: { provider?: string; model?: string },
+export function resolveIndexedSessionListProfile(
+  params: SessionListFilterParams,
+  reference: string,
+  index: NonNullable<SessionListFilterParams["profileIndex"]>,
 ) {
-  const provider = normalizeOptionalString(identity.provider);
-  const model = normalizeOptionalString(identity.model);
-  fields.push(provider, model);
-  if (provider && model) {
-    fields.push(`${provider}/${model}`);
+  const context = params.getRowContext();
+  const identities = params.userProfileIdentityById ?? context.userProfileIdentityById;
+  const projectOwner = context.identityProjection?.owner ?? projectSessionOwner;
+  const projectPeople = context.identityProjection?.people ?? projectSessionPeople;
+  const visible = ([key, entry]: SessionEntryPair) =>
+    params.entryFilter?.(key, entry, expectDefined(params.getTarget(key), "selection row owner")) ??
+    true;
+  const viewerId =
+    params.viewerProfileId && resolveSessionProfileId(params.viewerProfileId, identities);
+  const checked = new Map<string, boolean>();
+  const allowedProfileIds = params.restrictProfileReferences
+    ? {
+        has(id: string) {
+          if (id === viewerId) {
+            return true;
+          }
+          let allowed = checked.get(id);
+          if (allowed === undefined) {
+            allowed = false;
+            for (const pair of index.entries(id)) {
+              if (!visible(pair)) {
+                continue;
+              }
+              const entry = pair[1];
+              const owner = projectOwner(entry, identities, params.cfg, params.configuredAgentIds);
+              if (
+                projectPeople(entry, identities, owner?.actor).some((p) => p.identity.id === id)
+              ) {
+                allowed = true;
+                break;
+              }
+            }
+            checked.set(id, allowed);
+          }
+          return allowed;
+        },
+      }
+    : undefined;
+  const result = resolveSessionListProfileReference(
+    reference,
+    index.references(reference, visible),
+    identities,
+    allowedProfileIds,
+  );
+  if (!result.ok) {
+    throw new Error("Person link is ambiguous. Use a longer profile ID in the Activity URL.");
   }
+  return result.value;
 }
 
 function matchesSessionListSearch(fields: Array<string | undefined>, search: string): boolean {
   return fields.some(
-    (field) => typeof field === "string" && normalizeLowercaseStringOrEmpty(field).includes(search),
+    (field) => typeof field === "string" && normalizeSessionSearchLiteral(field).includes(search),
   );
 }
 
-// Selection facts are replaced with the resident entry; weak keys release retired revisions.
 const staticSearchFields = new WeakMap<
-  NonNullable<ReturnType<SessionListTargetLookup>>["selection"],
-  { literal: string[]; titles: string[] }
+  SessionEntry,
+  { key: string; literal: string; titles: string; titleLiteralEnd: number; titleWordsEnd: number }
 >();
+const LITERAL_SEPARATOR = "A";
+const TITLE_SEPARATOR = "\n";
+const RUN_STATE_SEARCH_TERMS = [
+  ...SessionRunStatusSchema.anyOf.map((status) => status.const),
+  "live running",
+  "idle",
+];
 
 function createActivityPulse(opts: SessionsListParams): SessionActivityPulse | undefined {
   const boundaries = opts.activityPulseBoundaries;
@@ -169,13 +230,35 @@ function createActivityPulse(opts: SessionsListParams): SessionActivityPulse | u
   };
 }
 
-export function* filterSessionEntries(
+export function addAgentActivity(
+  activity: Map<string, SessionAgentActivity>,
+  agentId: string,
+  reply?: SessionAgentActivity["reply"],
+  workingKey?: string,
+) {
+  if (!reply && !workingKey) {
+    return;
+  }
+  const item = activity.get(agentId) ?? { agentId };
+  if (reply && (!item.reply || reply.timestamp > item.reply.timestamp)) {
+    item.reply = reply;
+  }
+  if (workingKey) {
+    (item.activeKeys ??= []).push(workingKey);
+  }
+  activity.set(agentId, item);
+}
+
+export function filterSessionEntries(
   params: SessionListFilterParams,
-): SynchronousWork<SessionListFilteredEntries> {
-  const { cfg, opts, now, shouldYield } = params;
+  window?: { offset: number; limit?: number; ownerLimit: number },
+): SessionListFilteredEntries {
+  const { cfg, opts, now, configuredAgentIds } = params;
+  const profileRows = params.profilePass?.kind === "rows" ? params.profilePass : undefined;
+  const facetsOnly = params.profilePass?.kind === "facets";
   let rowContext: SessionListRowContext | undefined;
   const getRowContext = () => (rowContext ??= params.getRowContext());
-  const search = normalizeLowercaseStringOrEmpty(opts.search);
+  const search = normalizeSessionSearchLiteral(opts.search);
   const activeMinutes =
     typeof opts.activeMinutes === "number" && Number.isFinite(opts.activeMinutes)
       ? Math.max(1, Math.floor(opts.activeMinutes))
@@ -186,211 +269,302 @@ export function* filterSessionEntries(
   const activeCutoff = activeMinutes === undefined ? undefined : now - activeMinutes * 60_000;
   let activityExpiresAt = Infinity;
   const entries: SessionEntryPair[] = [];
+  let totalCount = 0;
   const ownerEntries: SessionEntryPair[] = [];
   const ownerFacet = new Map<string, SessionOwnerFacetIdentity>();
+  const agentActivity = opts.includeAgentActivity
+    ? new Map<string, SessionAgentActivity>()
+    : undefined;
+  const unread = opts.unreadAgentsOnly ? new Set<string>() : undefined;
   const ownerSessionCounts = opts.includeOwnerSessionCounts
     ? new Map<string, SessionOwnerSessionCount>()
     : undefined;
+  const ownerSessionProfiles = ownerSessionCounts ? new Map<string, string>() : undefined;
   const people = new Map<string, NonNullable<SessionsListResult["people"]>[number]>();
   let peopleSessionCount = 0;
   let peopleIncomplete = false;
   const activityPulse = createActivityPulse(opts);
   const pulsePeople = activityPulse && opts.includePeople ? new Set<string>() : undefined;
-  const configuredAgentIds = params.configuredAgentIds ?? new Set(listAgentIds(cfg));
   const identities =
     params.userProfileIdentityById ?? new Map<string, SessionActorProfileIdentity | undefined>();
   const identityProjection = getRowContext().identityProjection;
   const projectOwner = identityProjection?.owner ?? projectSessionOwner;
-  const projectParticipants = identityProjection?.participants ?? projectSessionParticipants;
-  const projectInvolvement = identityProjection?.involvement ?? projectSessionProfileInvolvement;
   const projectPeople = identityProjection?.people ?? projectSessionPeople;
   const profileRelation = opts.profileRelation
     ? {
         ...opts.profileRelation,
-        profileId: projectSessionParticipant(
-          { type: "profile", id: opts.profileRelation.profileId },
-          identities,
-          cfg,
-        ).identity.id,
+        profileId: resolveSessionProfileId(opts.profileRelation.profileId, identities),
       }
     : undefined;
   const involvingActorId = normalizeOptionalString(params.involvingActorId);
 
-  // Person references resolve before candidate filters; ordinary reads need no roster copy.
   const visibleEntries: SessionEntryPair[] = [];
-  if (opts.involvingProfileId) {
-    for (const pair of params.entries) {
-      if (params.entryFilter?.(pair[0], pair[1]) ?? true) {
+  if (opts.involvingProfileId && !profileRows) {
+    for (const pair of params.entries("all")) {
+      if (
+        params.entryFilter?.(
+          pair[0],
+          pair[1],
+          expectDefined(params.getTarget(pair[0]), "selection row owner"),
+        ) ??
+        true
+      ) {
         visibleEntries.push(pair);
-      }
-      if (shouldYield?.()) {
-        yield;
       }
     }
   }
   const allowedProfileIds =
-    opts.involvingProfileId && params.restrictProfileReferences ? new Set<string>() : undefined;
+    opts.involvingProfileId && !profileRows && params.restrictProfileReferences
+      ? new Set<string>()
+      : undefined;
   if (allowedProfileIds) {
+    if (params.viewerProfileId) {
+      allowedProfileIds.add(resolveSessionProfileId(params.viewerProfileId, identities));
+    }
     for (const [, entry] of visibleEntries) {
       const owner = projectOwner(entry, identities, cfg, configuredAgentIds)?.actor;
       for (const person of projectPeople(entry, identities, owner)) {
         allowedProfileIds.add(person.identity.id);
       }
-      if (shouldYield?.()) {
-        yield;
-      }
     }
   }
-  const profileReference = opts.involvingProfileId
-    ? yield* resolveSessionListProfileReference(
-        opts.involvingProfileId,
-        visibleEntries,
-        identities,
-        allowedProfileIds,
-        shouldYield,
-      )
-    : undefined;
+  const profileReference =
+    opts.involvingProfileId && !profileRows
+      ? resolveSessionListProfileReference(
+          opts.involvingProfileId,
+          visibleEntries,
+          identities,
+          allowedProfileIds,
+        )
+      : undefined;
   if (profileReference && !profileReference.ok) {
     throw new Error("Person link is ambiguous. Use a longer profile ID in the Activity URL.");
   }
-  const selectedProfileId = profileReference?.value;
+  const selectedProfileId = profileRows?.id ?? profileReference?.value;
 
-  const candidateEntries = opts.involvingProfileId ? visibleEntries : params.entries;
+  const candidateEntries =
+    opts.involvingProfileId && !profileRows
+      ? visibleEntries.filter(([, entry]) => matchesSessionArchiveFilter(entry, opts.archived))
+      : params.entries(opts.archived);
   const includeGlobal = opts.includeGlobal === true;
   const includeUnknown = opts.includeUnknown === true;
   const spawnedBy = typeof opts.spawnedBy === "string" ? opts.spawnedBy : "";
   const label = normalizeOptionalString(opts.label) ?? "";
   const boardFace = opts.boardFace;
-  const agentFilter = typeof opts.agentId === "string" ? normalizeAgentId(opts.agentId) : "";
-  // Excluded rows must not participate in search or ownership resolution.
-  const titleSearch = search && normalizeSessionSearchText(search);
+  const agentFilter =
+    !params.agentScoped && typeof opts.agentId === "string" && normalizeAgentId(opts.agentId);
+  const titleSearch = search && normalizeSessionSearchTitleFromLiteral(search);
+  const titlesOnly = opts.searchTitlesOnly === true;
+  const searchRunState =
+    !titlesOnly && search && RUN_STATE_SEARCH_TERMS.some((status) => status.includes(search));
+  const searchAgentKey = search.startsWith("agent:");
+  let identityMatches: Map<string, boolean> | undefined;
+  let modelMatches: Map<string, boolean> | undefined;
+  let runtimeMatches: Map<string, boolean> | undefined;
+  let searchModels: boolean | undefined;
+  const matchesModelRefs = (
+    key: string,
+    read: () => Array<Parameters<typeof addSessionListSearchModelFields>[1]>,
+  ) => {
+    let modelMatch = modelMatches?.get(key);
+    if (modelMatch === undefined) {
+      const models: Array<string | undefined> = [];
+      for (const identity of read()) {
+        addSessionListSearchModelFields(models, identity);
+      }
+      modelMatch = matchesSessionListSearch(models, search);
+      (modelMatches ??= new Map()).set(key, modelMatch);
+    }
+    return modelMatch;
+  };
   const matchesSearch = search
-    ? (key: string, entry: SessionEntry): boolean => {
-        const target = expectDefined(params.getTarget(key), "search row owner");
+    ? (
+        key: string,
+        entry: SessionEntry,
+        target: NonNullable<ReturnType<SessionListTargetLookup>>,
+      ): boolean => {
         const storeKey = target.storeKey ?? key;
-        let fields = staticSearchFields.get(target.selection);
-        if (!fields) {
-          const titles = [
-            entry.label,
-            entry.subject,
-            entry.category,
-            resolveSessionListSearchDisplayName(storeKey, entry),
-            resolveGatewaySessionDisplayName(storeKey, entry),
+        let fields = staticSearchFields.get(entry);
+        if (!fields || fields.key !== storeKey) {
+          const titleLabel = normalizeSessionSearchLiteral(entry.label);
+          const titleFields = [
+            titleLabel,
+            normalizeSessionSearchLiteral(entry.subject),
+            normalizeSessionSearchLiteral(resolveSessionListSearchDisplayName(storeKey, entry)),
+            titleLabel
+              ? ""
+              : normalizeSessionSearchLiteral(resolveGatewaySessionDisplayName(storeKey, entry)),
           ];
-          const rawFields = [
-            storeKey,
-            entry.sessionId,
-            ...titles,
-            resolveGatewaySessionKind(storeKey, entry),
-          ];
+          const literal = titleFields.join(LITERAL_SEPARATOR);
+          const titles = titleFields
+            .map(normalizeSessionSearchTitleFromLiteral)
+            .join(TITLE_SEPARATOR);
+          fields = {
+            key: storeKey,
+            literal,
+            titles,
+            titleLiteralEnd: literal.length,
+            titleWordsEnd: titles.length,
+          };
+          staticSearchFields.set(entry, fields);
+        }
+        if (!titlesOnly && fields.literal.length === fields.titleLiteralEnd) {
+          const category = normalizeSessionSearchLiteral(entry.category);
+          const rawFields = [storeKey, entry.sessionId, resolveGatewaySessionKind(storeKey, entry)];
           addSessionListSearchModelFields(rawFields, {
             provider: entry.modelProvider,
             model: entry.model,
           });
-          fields = {
-            literal: rawFields.map(normalizeLowercaseStringOrEmpty),
-            titles: titles.map(normalizeSessionSearchText),
-          };
-          staticSearchFields.set(target.selection, fields);
+          const goal = entry.goal && resolveGatewaySessionGoal(entry, now);
+          if (goal) {
+            rawFields.push(
+              `${goal.objective} ${goal.status} ${formatGoalSummary(goal)} ${goal.lastStatusNote ?? ""}`,
+            );
+          }
+          fields.literal +=
+            LITERAL_SEPARATOR +
+            category +
+            LITERAL_SEPARATOR +
+            rawFields.map(normalizeSessionSearchLiteral).join(LITERAL_SEPARATOR);
+          fields.titles += TITLE_SEPARATOR + normalizeSessionSearchTitleFromLiteral(category);
+        }
+        if (titlesOnly) {
+          const literalIndex = fields.literal.indexOf(search);
+          if (literalIndex >= 0 && literalIndex < fields.titleLiteralEnd) {
+            return true;
+          }
+          const titleIndex = titleSearch ? fields.titles.indexOf(titleSearch) : -1;
+          return titleIndex >= 0 && titleIndex < fields.titleWordsEnd;
         }
         if (
-          fields.literal.some((field) => field.includes(search)) ||
-          (titleSearch && fields.titles.some((field) => field.includes(titleSearch)))
+          fields.literal.includes(search) ||
+          (titleSearch && fields.titles.includes(titleSearch))
         ) {
           return true;
         }
         const agentId = target.agentId;
-        const metadataSnapshot = readPreparedGatewayModelCatalogMetadata(
-          params.modelCatalog instanceof Map ? params.modelCatalog.get(agentId) : undefined,
-        );
-        const run = projectGatewaySessionRunState({
-          key: storeKey,
-          entry,
-          now,
-          rowContext: getRowContext(),
-        }).fields;
-        const active = params.projectActiveRun?.(key, entry, agentId);
-        const state = projectGatewaySessionActiveRun(active, run.status);
-        const goal = resolveGatewaySessionGoal(entry, now);
-        if (
-          matchesSessionListSearch(
-            [
-              state.status,
-              isSessionRunActive(state)
-                ? "live running"
-                : state.hasActiveRun === false
-                  ? "idle"
-                  : undefined,
-              goal
-                ? `${goal.objective} ${goal.status} ${formatGoalSummary(goal)} ${goal.lastStatusNote ?? ""}`
-                : undefined,
-            ],
-            search,
-          )
-        ) {
-          return true;
-        }
-        if (matchesSessionListSearch([params.identityNames?.get(agentId)], search)) {
-          return true;
-        }
-        const source = expectDefined(params.getModelFacts, "prepared search row model facts")(key);
-        // Derived model aliases are not agent-key matches.
-        if (!search.startsWith("agent:")) {
-          const subagentRun = getRowContext().subagentRuns.getDisplaySubagentRun(storeKey);
-          const resolvedModel = resolveSessionModelIdentityRef(
-            cfg,
+        if (searchRunState) {
+          const run = projectGatewaySessionRunState({
+            key: storeKey,
             entry,
-            agentId,
-            subagentRun?.model,
-            {
-              allowPluginNormalization: false,
-              manifestPlugins: metadataSnapshot,
-              configuredDefaultModelByAgent: getRowContext().configuredDefaultModelByAgent,
-            },
-          );
-          const models: Array<string | undefined> = [];
-          for (const identity of [resolvedModel, source.selectedModel, source.rowModelIdentity]) {
-            addSessionListSearchModelFields(models, identity);
-          }
-          if (matchesSessionListSearch(models, search)) {
+            now,
+            rowContext: getRowContext(),
+          }).fields;
+          const active = params.projectActiveRun?.(key, entry, agentId);
+          const state = projectGatewaySessionActiveRun(active, run.status);
+          if (
+            matchesSessionListSearch(
+              [
+                state.status,
+                isSessionRunStateActive(state)
+                  ? "live running"
+                  : state.hasActiveRun === false
+                    ? "idle"
+                    : undefined,
+              ],
+              search,
+            )
+          ) {
             return true;
           }
         }
-        return matchesSessionListSearch(
-          [formatAgentRuntimeLabel(source.thinkingProjection.agentRuntime)],
-          search,
-        );
+        let identityMatch = identityMatches?.get(agentId);
+        if (identityMatch === undefined) {
+          identityMatch = matchesSessionListSearch([params.identityNames?.get(agentId)], search);
+          (identityMatches ??= new Map()).set(agentId, identityMatch);
+        }
+        if (identityMatch) {
+          return true;
+        }
+        searchModels ??=
+          searchAgentKey ||
+          expectDefined(params.modelSearchMayMatch, "prepared search model vocabulary")(search);
+        if (!searchModels) {
+          return false;
+        }
+        if (!searchAgentKey && (!entry.modelProvider?.trim() || !entry.model?.trim())) {
+          const subagentRun = getRowContext().subagentRuns.getSessionDisplayFacts(storeKey);
+          const modelKey = JSON.stringify([
+            "resolved",
+            agentId,
+            entry.modelProvider,
+            entry.model,
+            subagentRun?.model,
+            entry.providerOverride,
+            entry.modelOverride,
+            entry.modelOverrideRouteResolution,
+            entry.modelOverrideFallbackOriginProvider,
+            entry.modelOverrideFallbackOriginModel,
+          ]);
+          if (
+            matchesModelRefs(modelKey, () => [
+              resolveSessionModelIdentityRef(cfg, entry, agentId, subagentRun?.model, {
+                allowPluginNormalization: false,
+                manifestPlugins: readPreparedGatewayModelCatalogMetadata(
+                  params.modelCatalog instanceof Map ? params.modelCatalog.get(agentId) : undefined,
+                ),
+                configuredDefaultModelByAgent: getRowContext().configuredDefaultModelByAgent,
+              }),
+            ])
+          ) {
+            return true;
+          }
+        }
+        const source = expectDefined(params.getModelFacts, "prepared search row model facts")(key);
+        if (!searchAgentKey) {
+          const modelKey = JSON.stringify([
+            "prepared",
+            agentId,
+            source.selectedModel?.provider,
+            source.selectedModel?.model,
+            source.rowModelIdentity.provider,
+            source.rowModelIdentity.model,
+          ]);
+          if (
+            matchesModelRefs(modelKey, () => [source.selectedModel ?? {}, source.rowModelIdentity])
+          ) {
+            return true;
+          }
+        }
+        const runtimeLabel = formatAgentRuntimeLabel(source.thinkingProjection.agentRuntime);
+        let runtimeMatch = runtimeMatches?.get(runtimeLabel);
+        if (runtimeMatch === undefined) {
+          runtimeMatch = matchesSessionListSearch([runtimeLabel], search);
+          (runtimeMatches ??= new Map()).set(runtimeLabel, runtimeMatch);
+        }
+        return runtimeMatch;
       }
     : undefined;
-  const participantKeys = new Map<string, string>();
-  const matchesInvolvement = (
-    entry: SessionEntry,
-    effectiveOwner: NonNullable<ReturnType<typeof projectOwner>>["actor"] | undefined,
-    profileId: string,
-    personal: boolean,
-  ) => {
-    const state = projectInvolvement(entry, profileId, identities);
-    let participantKey = participantKeys.get(profileId);
-    if (!participantKey) {
-      participantKey = JSON.stringify({ type: "profile", id: profileId });
-      participantKeys.set(profileId, participantKey);
-    }
-    return (
-      !(personal && state?.hidden) &&
-      (Boolean(state?.lastMention || (personal && state?.hidden === false)) ||
-        (effectiveOwner?.identity?.type === "profile" &&
-          effectiveOwner.identity.id === profileId) ||
-        projectParticipants(entry, identities, cfg).has(participantKey))
-    );
-  };
+  const personalKeys = involvingActorId && params.involvementKeys(involvingActorId, true);
+  const relationKeys =
+    profileRelation?.relationship === "involving"
+      ? params.involvementKeys(profileRelation.profileId, false)
+      : undefined;
 
+  const canStopAtExpiredActivity =
+    window !== undefined &&
+    params.entriesSorted === true &&
+    opts.sortBy === "activity" &&
+    !params.personalPins?.size;
+  const searchBeforeDisclosure =
+    params.entryFilter !== undefined &&
+    !opts.involvingProfileId &&
+    !facetsOnly &&
+    !searchRunState &&
+    !opts.subagentView &&
+    opts.snoozedOnly !== true &&
+    !params.personalPins?.size
+      ? matchesSearch
+      : undefined;
   for (const pair of candidateEntries) {
-    if (shouldYield?.()) {
-      yield;
-    }
     const key = pair[0];
     const entry = pair[1];
-    if (!matchesSessionArchiveFilter(entry, opts.archived)) {
+    if (
+      profileRows &&
+      activeCutoff !== undefined &&
+      (opts.sortBy === "activity" ? sessionActivityTimestamp(entry) : (entry.updatedAt ?? 0)) <
+        activeCutoff
+    ) {
       continue;
     }
     if (
@@ -415,66 +589,107 @@ export function* filterSessionEntries(
     if (opts.group !== undefined && (entry.category ?? "") !== opts.group) {
       continue;
     }
-    if (!opts.involvingProfileId && params.entryFilter?.(key, entry) === false) {
-      continue;
-    }
     const target = expectDefined(params.getTarget(key), "selection row owner");
     const { selection } = target;
     const storeKey = target.storeKey ?? key;
     if (
       selection.isCronRun ||
-      (opts.excludeCron === true && selection.isCron) ||
+      (opts.excludeCron === true && (selection.isCron || entry.createdVia === "cron")) ||
       (opts.excludeSystem === true && selection.isSystem) ||
       (opts.excludeDock === true && selection.isDock) ||
       (opts.excludeSubagents === true && selection.isSubagent) ||
       (!includeGlobal && storeKey === "global") ||
-      (!includeUnknown && storeKey === "unknown")
+      (!includeUnknown && storeKey === "unknown") ||
+      (agentFilter && storeKey !== "global" && target.agentId !== agentFilter) ||
+      selection.isPhantom
     ) {
       continue;
     }
-    if (agentFilter && storeKey !== "global") {
-      const ownerAgentId = target.storeKey ? normalizeAgentId(target.agentId) : selection.agentId;
-      if (ownerAgentId !== agentFilter) {
-        continue;
-      }
+    const earlySearch = searchBeforeDisclosure && (titlesOnly || searchModels === false);
+    if (earlySearch && !searchBeforeDisclosure(key, entry, target)) {
+      continue;
     }
-    if (selection.isPhantom) {
+    if (
+      (!opts.involvingProfileId || profileRows) &&
+      params.entryFilter?.(key, entry, target) === false
+    ) {
       continue;
     }
     if (spawnedBy) {
       if (storeKey === "unknown" || storeKey === "global") {
         continue;
       }
-      const keepSpawned = resolveSessionChildOwners({
-        key,
-        entry,
-        now,
-        subagentRuns: getRowContext().subagentRuns,
-      }).includes(spawnedBy);
+      const keepSpawned =
+        (opts.sidebarChildren ? sidebarChildPlacement(entry, spawnedBy) : undefined) ??
+        resolveSessionChildOwners({
+          key,
+          entry,
+          now,
+          subagentRuns: getRowContext().subagentRuns,
+        }).includes(spawnedBy);
       if (!keepSpawned) {
         continue;
       }
     }
+    if (opts.subagentView) {
+      const work = params.subagentViewFor?.(key);
+      activityExpiresAt = Math.min(activityExpiresAt, work?.expiresAt ?? Infinity);
+      if (work?.view !== opts.subagentView) {
+        continue;
+      }
+    }
+    const snoozedUntil = entry.snoozedUntil ?? 0;
+    if (opts.snoozedOnly === true && snoozedUntil <= now) {
+      continue;
+    }
+    if (snoozedUntil > now && (opts.snoozedOnly === true || params.personalPins?.has(key))) {
+      activityExpiresAt = Math.min(activityExpiresAt, snoozedUntil - 1);
+    }
     if (
       opts.pinned !== undefined &&
-      (entry.pinnedAt !== undefined && isPinnableSessionEntry(storeKey, entry)) !== opts.pinned
+      (params.personalPinRank
+        ? params.personalPinRank(pair) > 0
+        : selection.pinnedAt !== undefined) !== opts.pinned
     ) {
       continue;
     }
-    if (matchesSearch && !matchesSearch(key, entry)) {
+    if (!earlySearch && matchesSearch && !matchesSearch(key, entry, target)) {
       continue;
     }
-    if (activeMinutes !== undefined) {
+    if (activeMinutes !== undefined && !profileRows) {
       const activity =
         opts.sortBy === "activity" ? sessionActivityTimestamp(entry) : (entry.updatedAt ?? 0);
       const expiresAt = activity + activeMinutes * 60_000;
       if (expiresAt < now) {
+        if (canStopAtExpiredActivity) {
+          break;
+        }
         continue;
       }
-      // Facets include candidates absent from the selected person or returned page.
       activityExpiresAt = Math.min(activityExpiresAt, expiresAt);
     }
-    const effectiveOwner = projectOwner(entry, identities, cfg, configuredAgentIds)?.actor;
+    if (profileRelation?.relationship === "created") {
+      const createdProfileId = sessionCreatorProfileId(entry.createdActor);
+      if (
+        !createdProfileId ||
+        resolveSessionProfileId(createdProfileId, identities) !== profileRelation.profileId
+      ) {
+        continue;
+      }
+    }
+    if (profileRelation?.relationship === "involving" && !relationKeys?.has(key)) {
+      continue;
+    }
+    const effectiveOwner =
+      (!params.pageOnly &&
+        (!unread ||
+          opts.includeOwnerSessionCounts ||
+          opts.includePeople ||
+          opts.involvingProfileId)) ||
+      ownerId ||
+      profileRelation?.relationship === "owned"
+        ? projectOwner(entry, identities, cfg, configuredAgentIds)?.actor
+        : undefined;
     if (
       profileRelation?.relationship === "owned" &&
       (effectiveOwner?.identity?.type !== "profile" ||
@@ -482,51 +697,36 @@ export function* filterSessionEntries(
     ) {
       continue;
     }
-    if (profileRelation?.relationship === "created") {
-      const createdProfileId = sessionCreatorProfileId(entry.createdActor);
-      if (
-        !createdProfileId ||
-        projectSessionParticipant({ type: "profile", id: createdProfileId }, identities, cfg)
-          .identity.id !== profileRelation.profileId
-      ) {
-        continue;
-      }
-    }
-    if (
-      profileRelation?.relationship === "involving" &&
-      !matchesInvolvement(entry, effectiveOwner, profileRelation.profileId, false)
-    ) {
-      continue;
-    }
-    if (effectiveOwner) {
+    if (!unread && !params.pageOnly && !profileRows && effectiveOwner) {
       addSessionOwnerFacetIdentity(ownerFacet, effectiveOwner);
     }
-    if (creatorId && entry.createdActor?.id !== creatorId) {
+    if (creatorId && resolveSessionCreatorActor(entry.createdActor)?.id !== creatorId) {
       continue;
     }
     if (ownerId && effectiveOwner?.id !== ownerId) {
       continue;
     }
-    // Preserve the existing viewer-independent owner facet; explicit relations still narrow it.
-    if (involvingActorId && !matchesInvolvement(entry, effectiveOwner, involvingActorId, true)) {
+    if (personalKeys && !personalKeys.has(key)) {
       continue;
     }
     if (opts.includePeople || opts.involvingProfileId) {
       const associated = projectPeople(entry, identities, effectiveOwner);
-      peopleSessionCount += 1;
-      peopleIncomplete ||=
-        (entry.participantCount ?? entry.participants?.length ?? 0) >= MAX_SESSION_PARTICIPANTS ||
-        entry.participants?.some((participant) => participant.identity.type === "legacy") === true;
-      for (const person of associated) {
-        const existing = people.get(person.identity.id);
-        if (existing) {
-          existing.identity = person.identity;
-          existing.label = person.label;
-          existing.avatarUrl = person.avatarUrl;
-          existing.sessionCount += 1;
-        } else {
-          // Counts belong to this request, never the cached association.
-          people.set(person.identity.id, { ...person, sessionCount: 1 });
+      if (!profileRows) {
+        peopleSessionCount += 1;
+        peopleIncomplete ||=
+          (entry.participantCount ?? entry.participants?.length ?? 0) >= MAX_SESSION_PARTICIPANTS ||
+          entry.participants?.some((participant) => participant.identity.type === "legacy") ===
+            true;
+        for (const person of associated) {
+          const existing = people.get(person.identity.id);
+          if (existing) {
+            existing.identity = person.identity;
+            existing.label = person.label;
+            existing.avatarUrl = person.avatarUrl;
+            existing.sessionCount += 1;
+          } else {
+            people.set(person.identity.id, { ...person, sessionCount: 1 });
+          }
         }
       }
       if (opts.involvingProfileId) {
@@ -540,6 +740,9 @@ export function* filterSessionEntries(
         }
       }
     }
+    if (facetsOnly) {
+      continue;
+    }
     if (
       ownerSessionCounts &&
       entry.archivedAt === undefined &&
@@ -547,15 +750,17 @@ export function* filterSessionEntries(
     ) {
       const profileId = effectiveOwner.identity.id;
       const counts = ownerSessionCounts.get(profileId) ?? { profileId, open: 0, running: 0 };
-      const agentId = target.agentId;
-      const active = params.projectActiveRun?.(key, entry, agentId);
       counts.open += 1;
-      counts.running += Number(
-        (active?.active === true && active.status !== "queued") ||
-          getRowContext().subagentRuns.countActiveDescendantRuns(storeKey) > 0 ||
-          getRowContext().projectedSubagentActivity?.has(storeKey) === true,
-      );
+      ownerSessionProfiles!.set(key, profileId);
       ownerSessionCounts.set(profileId, counts);
+    }
+    if (agentActivity && entry.archivedAt === undefined) {
+      addAgentActivity(
+        agentActivity,
+        target.agentId,
+        selection.isSystem || selection.isSubagent ? undefined : params.agentReplyFor?.(key),
+        opts.activeOnly ? storeKey : undefined,
+      );
     }
     if (activityPulse) {
       const agentId = target.agentId;
@@ -576,38 +781,65 @@ export function* filterSessionEntries(
         activityPulse.buckets[bucket] = (activityPulse.buckets[bucket] ?? 0) + 1;
       }
     }
+    if (unread) {
+      if (entry.archivedAt === undefined && deriveSessionUnread(entry)) {
+        unread.add(target.agentId);
+      }
+      continue;
+    }
     if (
+      ownerFirstActorId &&
       effectiveOwner?.identity?.type === "profile" &&
-      effectiveOwner.identity.id === ownerFirstActorId
+      effectiveOwner.identity.id === ownerFirstActorId &&
+      (!window || ownerEntries.length < window.ownerLimit)
     ) {
       ownerEntries.push(pair);
     }
-    entries.push(pair);
+    if (
+      !window ||
+      (totalCount >= window.offset && (window.limit === undefined || entries.length < window.limit))
+    ) {
+      entries.push(pair);
+    }
+    totalCount++;
+    if (
+      params.pageOnly &&
+      window?.limit !== undefined &&
+      totalCount > window.offset + window.limit
+    ) {
+      break;
+    }
   }
 
-  const { people: visiblePeople, overflow } = projectSessionPeopleFacet(people, selectedProfileId);
+  const facet =
+    opts.includePeople && !facetsOnly && !profileRows && !params.collectPeopleCandidates
+      ? projectSessionPeopleFacet(people, selectedProfileId)
+      : undefined;
   if (activityPulse && pulsePeople) {
     activityPulse.people = pulsePeople.size;
   }
   return {
     entries,
     ownerEntries,
+    totalCount,
     ownerFacet: sortSessionOwnerFacet(ownerFacet),
+    ...(agentActivity ? { agentActivity: [...agentActivity.values()] } : {}),
+    ...(unread ? { unreadAgentIds: [...unread].toSorted() } : {}),
     ...(ownerSessionCounts
       ? {
+          ownerSessionProfiles,
           ownerSessionCounts: [...ownerSessionCounts.values()].toSorted((a, b) =>
             a.profileId.localeCompare(b.profileId),
           ),
         }
       : {}),
-    // Empty time/search windows do not invalidate a resolved person link.
     involvingProfileId: selectedProfileId,
     ...(Number.isFinite(activityExpiresAt) ? { activityExpiresAt } : {}),
     ...(activityPulse ? { activityPulse } : {}),
-    ...(opts.includePeople
+    ...(opts.includePeople && !profileRows
       ? {
-          people: visiblePeople,
-          peopleIncomplete: peopleIncomplete || overflow,
+          ...(facet ? { people: facet.people } : { peopleCandidates: people }),
+          peopleIncomplete: peopleIncomplete || facet?.overflow === true,
           peopleSessionCount,
         }
       : {}),

@@ -6,20 +6,18 @@ import {
 } from "@openclaw/gateway-client/browser";
 import { asNullableRecord as asRecord } from "@openclaw/normalization-core/record-coerce";
 import { projectAssistantDisplayContent } from "../../../../src/shared/assistant-display-content.js";
+import { resolveAssistantMessagePhase } from "../../../../src/shared/chat-message-content.js";
 import { t } from "../../i18n/index.ts";
 import { isAssistantHeartbeatAckForDisplay } from "../../lib/chat/heartbeat-display.ts";
 import { extractText } from "../../lib/chat/message-extract.ts";
-import {
-  isHiddenAssistantStreamText,
-  isSilentReplyStream,
-  shouldHideAssistantChatMessage,
-} from "../../lib/chat/message-visibility.ts";
+import { isHiddenAssistantStreamText } from "../../lib/chat/message-visibility.ts";
+import { hasPrivateChatDisplay } from "../../lib/chat/private-command-display.ts";
 import { visibleSessionMatches } from "../../lib/sessions/navigation.ts";
 import { isUiGlobalSessionKey, resolveUiDefaultAgentId } from "../../lib/sessions/session-key.ts";
 import { materializeVisibleAssistantStreamMessages } from "./chat-history-stream.ts";
 import type { ChatEventPayload } from "./chat-history.ts";
 import { withChatReasoning } from "./chat-reasoning.ts";
-import { reconcileChatRunStartup } from "./chat-run-startup.ts";
+import { isChatRunRecoveryStatus, reconcileChatRunStartup } from "./chat-run-startup.ts";
 import type { ChatState } from "./chat-state-contract.ts";
 import { transcriptRunId } from "./chat-thread-run-identity.ts";
 import {
@@ -29,6 +27,7 @@ import {
   setChatRunOwner,
   publishChatSessionProjection,
   reduceChatSessionProjection,
+  setActiveChatRun,
 } from "./history-merge.ts";
 import {
   adoptStartedChatRun,
@@ -39,7 +38,6 @@ import { appendChatMessageToCache, readChatMessagesFromCache } from "./session-m
 import { persistedSteerTargetRunId, replaceChatStream } from "./stream-causal-boundary.ts";
 import {
   appendTerminalAssistantMessage,
-  clearToolStreamSegments,
   terminalMessageReplacesVisibleStream,
 } from "./stream-reconciliation.ts";
 import {
@@ -79,25 +77,18 @@ function resolveGatewayErrorText(
 ): string {
   const errorText = payload.errorMessage?.trim();
   if (errorText) {
-    if (
-      payload.state === "error" &&
-      (payload.errorKind === "state_contention" ||
-        payload.stopReason === "aborted-partial-persistence-failed")
-    ) {
-      return errorText;
-    }
-    const summary =
-      errorText.startsWith("⚠️") || errorText.startsWith("Error:")
-        ? errorText
-        : `Error: ${errorText}`;
     const detail = formatGatewayErrorDetail(payload);
-    return detail ? `${summary}\n\n${detail}` : summary;
+    return detail ? `${errorText}\n\n${detail}` : errorText;
   }
   const messageText = message ? extractText(message)?.trim() : null;
   return messageText || "chat error";
 }
 
-export function handleChatGatewayEvent(state: ChatState, incoming?: ChatEventPayload) {
+export function handleChatGatewayEvent(
+  state: ChatState,
+  incoming?: ChatEventPayload,
+  eventSeq?: number,
+) {
   if (!incoming) {
     return null;
   }
@@ -112,6 +103,18 @@ export function handleChatGatewayEvent(state: ChatState, incoming?: ChatEventPay
     displayEvent.state === "aborted" && displayEvent.stopReason === "auth-revoked"
       ? { ...displayEvent, errorMessage: t("chat.providerAccessRemoved") }
       : displayEvent;
+  const chatgptUsageLimitCode =
+    payload.state === "error" &&
+    payload.errorDetail?.provider === "openai" &&
+    payload.errorDetail.httpStatus === 429
+      ? payload.errorDetail.providerErrorCode
+      : undefined;
+  const chatgptUsageLimitKind =
+    chatgptUsageLimitCode === "subscription_sharing_workplace_individual_usage_limit_exceeded"
+      ? "chatgpt_business_usage_limit"
+      : chatgptUsageLimitCode === "subscription_sharing_usage_limit_exceeded"
+        ? "chatgpt_consumer_usage_limit"
+        : undefined;
   const errorKind =
     payload.state === "error" && payload.errorKind === "state_contention"
       ? "state_contention"
@@ -119,7 +122,16 @@ export function handleChatGatewayEvent(state: ChatState, incoming?: ChatEventPay
         ? "stop"
         : payload.errorDetail?.providerRuntimeFailureKind === "auth_refresh"
           ? "auth_refresh"
-          : undefined;
+          : chatgptUsageLimitKind;
+  const recoveryProvider = errorKind === "auth_refresh" ? payload.errorDetail?.provider : undefined;
+  const publishError = (message: Record<string, unknown> | null) =>
+    setChatRunError(
+      state,
+      resolveGatewayErrorText(payload, message),
+      payload.runId,
+      errorKind,
+      recoveryProvider,
+    );
   const injectedMessageId =
     payload.state === "final" && payload.seq === 0 && payload.runId?.startsWith("inject-")
       ? payload.runId.slice("inject-".length)
@@ -131,8 +143,6 @@ export function handleChatGatewayEvent(state: ChatState, incoming?: ChatEventPay
         ? withChatReasoning(state, normalizeFinalAssistantMessage(payload.message), payload.runId)
         : normalizeFinalAssistantMessage(payload.message)
       : null;
-  // Only seq-zero inject deliveries encode a row ID: ordinary runs start at one
-  // and may use any client-selected ID. Reconcile with session.message/history.
   const normalizedFinalMessage =
     injectedMessageId && incomingFinalMessage
       ? {
@@ -140,12 +150,11 @@ export function handleChatGatewayEvent(state: ChatState, incoming?: ChatEventPay
           __openclaw: { ...asRecord(incomingFinalMessage["__openclaw"]), id: injectedMessageId },
         }
       : incomingFinalMessage;
+  const hasPrivateDisplay = hasPrivateChatDisplay(normalizedFinalMessage);
   const terminalAfterSequence = (
     messages: unknown[],
     runId: string | null | undefined,
   ): number | null | undefined => {
-    // Display projections own an unpersisted tail; a durable row cannot claim
-    // that occurrence by run identity alone.
     if (displayMessage !== incoming.message) {
       return null;
     }
@@ -156,7 +165,6 @@ export function handleChatGatewayEvent(state: ChatState, incoming?: ChatEventPay
             persistedSteerTargetRunId(entry) === runId,
         )
       : undefined;
-    // A known steer with no position still fences earlier same-run answers.
     return latestSteer ? (readSessionMessageIdentity(latestSteer)?.sequence ?? null) : undefined;
   };
   const hadActiveRunBeforeEvent = state.chatRunId !== null;
@@ -170,7 +178,7 @@ export function handleChatGatewayEvent(state: ChatState, incoming?: ChatEventPay
   if (!sessionMatches) {
     if (payload.state === "final") {
       const finalMessage = normalizedFinalMessage;
-      if (finalMessage && !shouldHideAssistantChatMessage(finalMessage)) {
+      if (finalMessage && !isAssistantHeartbeatAckForDisplay(finalMessage)) {
         const cacheAgentId = isUiGlobalSessionKey(payload.sessionKey)
           ? (payload.agentId ?? resolveUiDefaultAgentId(state))
           : payload.agentId;
@@ -207,7 +215,7 @@ export function handleChatGatewayEvent(state: ChatState, incoming?: ChatEventPay
   if (injectedMessageId) {
     if (
       normalizedFinalMessage &&
-      !shouldHideAssistantChatMessage(normalizedFinalMessage) &&
+      !isAssistantHeartbeatAckForDisplay(normalizedFinalMessage) &&
       !state.chatMessages.some(
         (message) => readSessionMessageIdentity(message)?.id === injectedMessageId,
       )
@@ -226,8 +234,6 @@ export function handleChatGatewayEvent(state: ChatState, incoming?: ChatEventPay
     runId: string | null | undefined,
   ): void => {
     const event = payload as ChatEventPayload & { messageId?: unknown; messageSeq?: unknown };
-    // A pre-steer durable reply cannot claim a later final from the same run.
-    // This is an identity fence; the thread builder owns presentation order.
     const afterSequence = terminalAfterSequence(state.chatMessages, runId);
     publishChatSessionProjectionMessages(state, visibleMessages, {
       scope,
@@ -249,6 +255,7 @@ export function handleChatGatewayEvent(state: ChatState, incoming?: ChatEventPay
           getChatSessionProjection(state, scope),
           normalizedFinalMessage ? { ...payload, message: normalizedFinalMessage } : payload,
           scope,
+          eventSeq,
         )
       : null;
   if (projectedRun) {
@@ -265,7 +272,7 @@ export function handleChatGatewayEvent(state: ChatState, incoming?: ChatEventPay
     ) {
       return;
     }
-    clearToolStreamSegments(state);
+    state.chatStreamSegments = [];
     const sessionKeys = [state.sessionKey, payload.sessionKey];
     if (terminalStatus === "yielded") {
       reconcileChatRunLifecycle(state, {
@@ -281,13 +288,18 @@ export function handleChatGatewayEvent(state: ChatState, incoming?: ChatEventPay
       terminalStatus === "completed"
         ? ("done" as const)
         : terminalStatus === "aborted"
-          ? ("killed" as const)
+          ? payload.stopReason === "restart"
+            ? ("interrupted" as const)
+            : ("killed" as const)
           : terminalStatus === "timeout"
             ? ("timeout" as const)
             : ("failed" as const);
     reconcileChatRunLifecycle(state, {
       outcome: terminalStatus === "completed" ? "done" : "interrupted",
       sessionStatus,
+      suppressErrorNotice: payload.suppressErrorNotice,
+      localModelMayStillBeFinishing:
+        payload.state === "aborted" && payload.localModelMayStillBeFinishing,
       errorMessage: payload.errorMessage?.trim()
         ? resolveGatewayErrorText(payload, null)
         : undefined,
@@ -314,13 +326,14 @@ export function handleChatGatewayEvent(state: ChatState, incoming?: ChatEventPay
       const diagnosticOwnerRunId =
         state.chatRunId ?? pendingRunId ?? state.lastLocalTerminalReconcile?.runId;
       if (
+        !payload.suppressErrorNotice &&
         diagnosticOwnerRunId === payload.runId &&
         payload.errorMessage?.trim() &&
-        projectedRun.currentRun?.errorMessage !== previousTerminalRun.errorMessage
+        (projectedRun.currentRun?.errorMessage !== previousTerminalRun.errorMessage ||
+          (errorKind && state.chatRunError?.kind !== errorKind) ||
+          (errorKind === "auth_refresh" && state.chatRunError?.provider !== recoveryProvider))
       ) {
-        // Late diagnostics belong to the active, pending, or latest locally terminal run;
-        // publishing them over a newer response falsely marks the new run failed.
-        setChatRunError(state, resolveGatewayErrorText(payload, null), payload.runId, errorKind);
+        publishError(null);
       }
       if (payload.state === "error") {
         reconcileOwnedTerminalRun();
@@ -332,8 +345,9 @@ export function handleChatGatewayEvent(state: ChatState, incoming?: ChatEventPay
       payload.state === "aborted" ||
       (payload.state === "final" &&
         (!incomingFinal ||
-          shouldHideAssistantChatMessage(incomingFinal) ||
-          hasSessionProjectionAcceptedFinal(previousTerminalRun, incomingFinal)))
+          isAssistantHeartbeatAckForDisplay(incomingFinal) ||
+          (!hasPrivateDisplay &&
+            hasSessionProjectionAcceptedFinal(previousTerminalRun, incomingFinal))))
     ) {
       reconcileOwnedTerminalRun();
       return payload.state;
@@ -350,20 +364,17 @@ export function handleChatGatewayEvent(state: ChatState, incoming?: ChatEventPay
     if (payload.state === "status") {
       adoptStartedChatRun(state, payload.runId, Date.now());
     } else {
-      state.chatRunId = payload.runId;
+      setActiveChatRun(state, payload.runId);
       setChatRunOwner(state, payload.runId);
       state.chatRunError = null;
       state.chatStreamStartedAt ??= Date.now();
     }
   }
 
-  // Terminal events for the active client run carry runId; missing-runId events are unowned.
-  // Final from another run (e.g. sub-agent announce): refresh history to show new message.
-  // See https://github.com/openclaw/openclaw/issues/1909
   if (state.chatRunId && payload.runId !== state.chatRunId) {
     if (payload.state === "final") {
       const finalMessage = normalizedFinalMessage;
-      if (finalMessage && !shouldHideAssistantChatMessage(finalMessage)) {
+      if (finalMessage && !isAssistantHeartbeatAckForDisplay(finalMessage)) {
         publishVisibleTerminal(finalMessage, [...state.chatMessages, finalMessage], payload.runId);
         return null;
       }
@@ -373,7 +384,6 @@ export function handleChatGatewayEvent(state: ChatState, incoming?: ChatEventPay
   }
 
   if (activeRunMatches && displayMessage !== incoming.message) {
-    // An empty display tail is authoritative too; do not materialize an older live copy.
     replaceChatStream(state, extractText(displayMessage) ?? null);
   }
 
@@ -397,8 +407,6 @@ export function handleChatGatewayEvent(state: ChatState, incoming?: ChatEventPay
   };
   const publishInterruptedStream = () => {
     publishChatSessionProjectionMessages(state, materializeVisibleStream(), { scope });
-    // Message-less terminal events still own the retained partial's outcome
-    // until saved history replaces this live projection.
     rememberLiveTerminalRun(
       state.chatMessages.findLast((message) => transcriptRunId(message) === terminalRunId),
       terminalRunId,
@@ -418,13 +426,10 @@ export function handleChatGatewayEvent(state: ChatState, incoming?: ChatEventPay
           phase: "retrying" as const,
           seq: payload.seq,
           ...(payload.retry.retryAt === undefined ? {} : { retryAt: payload.retry.retryAt }),
-          message: t("chat.startupStatus.retrying", {
-            attempt: String(payload.retry.attempt),
-            maxAttempts: String(payload.retry.maxAttempts),
-          }),
         }
       : payload.phase && {
           phase: payload.phase,
+          ...(payload.waitReason ? { waitReason: payload.waitReason } : {}),
           ...(payload.seq === undefined ? {} : { seq: payload.seq }),
         };
     if (status) {
@@ -438,15 +443,27 @@ export function handleChatGatewayEvent(state: ChatState, incoming?: ChatEventPay
   }
 
   if (payload.state === "delta") {
-    if (payload.runId && payload.runId === state.chatRunId) {
+    const next = payload.message == null ? null : (extractText(payload.message) ?? "");
+    if (
+      payload.runId &&
+      payload.runId === state.chatRunId &&
+      next?.trim() &&
+      resolveAssistantMessagePhase(payload.message) !== "commentary"
+    ) {
+      reconcileChatRunStartup(state, {
+        state: "status",
+        phase: "answer",
+        runId: payload.runId,
+      });
+    } else if (
+      payload.runId &&
+      payload.runId === state.chatRunId &&
+      isChatRunRecoveryStatus(state.chatRunStartup)
+    ) {
       reconcileChatRunStartup(state, { state: "activity", runId: payload.runId });
     }
-    const next = payload.message == null ? null : (extractText(payload.message) ?? "");
     if (typeof next === "string") {
-      const hidden =
-        isSilentReplyStream(next) || isAssistantHeartbeatAckForDisplay(payload.message);
-      // A replacement retires the previous baseline even when its new text is hidden;
-      // ignoring it would keep already-saved text visible beside its durable row.
+      const hidden = isAssistantHeartbeatAckForDisplay(payload.message);
       if (payload.replace) {
         replaceChatStream(state, hidden ? "" : next);
       } else if (!hidden) {
@@ -454,19 +471,18 @@ export function handleChatGatewayEvent(state: ChatState, incoming?: ChatEventPay
       }
     }
   } else if (payload.state === "final") {
-    const finalMessage = normalizedFinalMessage;
-    if (authoritativeTerminalMatches) {
-      // History already owns this run's terminal message. Discard the live
-      // projection; terminal cleanup below clears its remaining stream.
-    } else if (finalMessage && !shouldHideAssistantChatMessage(finalMessage)) {
-      publishTerminalStream(finalMessage, materializeVisibleStream());
-    } else {
-      publishChatSessionProjectionMessages(state, materializeVisibleStream(), { scope });
+    if (!authoritativeTerminalMatches || hasPrivateDisplay) {
+      const finalMessage = normalizedFinalMessage;
+      if (finalMessage && !isAssistantHeartbeatAckForDisplay(finalMessage)) {
+        publishTerminalStream(finalMessage, materializeVisibleStream());
+      } else {
+        publishChatSessionProjectionMessages(state, materializeVisibleStream(), { scope });
+      }
     }
     reconcileOwnedTerminalRun();
   } else if (payload.state === "aborted") {
     const normalizedMessage = normalizeAbortedAssistantMessage(payload.message);
-    if (normalizedMessage && !shouldHideAssistantChatMessage(normalizedMessage)) {
+    if (normalizedMessage && !isAssistantHeartbeatAckForDisplay(normalizedMessage)) {
       const visibleMessages = materializeVisibleStream({
         replacementMessages: [normalizedMessage],
         includeCurrent: false,
@@ -476,13 +492,13 @@ export function handleChatGatewayEvent(state: ChatState, incoming?: ChatEventPay
       publishInterruptedStream();
     }
     if (payload.errorMessage?.trim()) {
-      setChatRunError(state, resolveGatewayErrorText(payload, null), payload.runId, errorKind);
+      publishError(null);
     }
     reconcileOwnedTerminalRun();
   } else if (payload.state === "error") {
     const payloadMessage = normalizeFinalAssistantMessage(payload.message);
     const visiblePayloadMessage =
-      payloadMessage && !shouldHideAssistantChatMessage(payloadMessage) ? payloadMessage : null;
+      payloadMessage && !isAssistantHeartbeatAckForDisplay(payloadMessage) ? payloadMessage : null;
     const projectedErrorMessage = Boolean(
       visiblePayloadMessage &&
       isSessionProjectionErrorMessage(visiblePayloadMessage, payload.errorMessage),
@@ -509,20 +525,13 @@ export function handleChatGatewayEvent(state: ChatState, incoming?: ChatEventPay
         publishInterruptedStream();
       }
     }
-    // The shared Gateway projection owns timeout classification; preserve it
-    // when publishing selected-session and sidebar terminal status.
     reconcileOwnedTerminalRun();
-    setChatRunError(
-      state,
-      resolveGatewayErrorText(payload, projectedErrorMessage ? visiblePayloadMessage : null),
-      payload.runId,
-      errorKind,
-    );
+    if (!payload.suppressErrorNotice) {
+      publishError(projectedErrorMessage ? visiblePayloadMessage : null);
+    }
   }
   if (payload.state !== "delta") {
-    // Terminal materialization transfers ownership into chatMessages; retaining
-    // the stream segments would render the same run output a second time.
-    clearToolStreamSegments(state);
+    state.chatStreamSegments = [];
   }
   return payload.state;
 }

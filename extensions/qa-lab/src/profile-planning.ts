@@ -1,5 +1,4 @@
 import { uniqueStrings } from "openclaw/plugin-sdk/string-coerce-runtime";
-import type { QaCliBackendAuthMode } from "./gateway-child.js";
 import {
   defaultQaModelForMode,
   normalizeQaProviderMode,
@@ -97,7 +96,6 @@ export function resolveQaRunProfileExecutionSelection(params: {
   channelDriver: QaScorecardChannelDriver;
   channel?: string | null;
   defaultChannel?: string;
-  claudeCliAuthMode?: QaCliBackendAuthMode;
   executionKind?: QaSeedScenarioWithSource["execution"]["kind"];
   supportsChannel?: (channel: string) => boolean;
   resolveModuleFlowSupport?: (channel?: string) => boolean;
@@ -109,7 +107,6 @@ export function resolveQaRunProfileExecutionSelection(params: {
     if (params.executionKind && scenario.execution.kind !== params.executionKind) {
       reasons.push(`execution.kind=${params.executionKind}`);
     }
-    // qa-channel is the built-in harness channel, so another driver cannot implement it.
     if (
       scenario.execution.channels?.length === 1 &&
       scenario.execution.channels[0] === "qa-channel" &&
@@ -131,7 +128,6 @@ export function resolveQaRunProfileExecutionSelection(params: {
         primaryModel: params.primaryModel,
         channelDriver: params.channelDriver,
         channel: effectiveChannel,
-        claudeCliAuthMode: params.claudeCliAuthMode,
         supportsModuleFlows: params.resolveModuleFlowSupport?.(effectiveChannel),
       }),
     );

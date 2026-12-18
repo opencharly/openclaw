@@ -6,9 +6,11 @@ import {
 import { upsertSessionEntryCore } from "../../../config/sessions/session-accessor.js";
 import { loadSessionEntryForAdmission } from "../../../config/sessions/session-accessor.sqlite-entry-admission.js";
 import { withOwnedSessionTranscriptWrites } from "../../../config/sessions/transcript-write-context.js";
+import { persistInternalSourceReply } from "../../../gateway/internal-source-reply-persistence.js";
 import { rotateAgentEventLifecycleGeneration } from "../../../infra/agent-events.js";
 import type { ImageContent } from "../../../llm/types.js";
 import { createNestedToolActivity } from "../../../sessions/nested-tool-activity.js";
+import type { UserTurnInput } from "../../../sessions/user-turn-input.types.js";
 import { createUserTurnTranscriptRecorder } from "../../../sessions/user-turn-transcript.js";
 import {
   closeOpenClawAgentDatabasesAsync,
@@ -26,6 +28,7 @@ import {
 import { createResourceLoader } from "../../sessions/agent-session-loop-resource-loader.test-support.js";
 import { agentSessionSetPromptPreparation } from "../../sessions/agent-session-prompting.js";
 import type { AgentSession } from "../../sessions/agent-session.js";
+import type { ExtensionFactory } from "../../sessions/extensions/types.js";
 import { SessionManager } from "../../sessions/session-manager.js";
 import { SettingsManager } from "../../sessions/settings-manager.js";
 import {
@@ -39,11 +42,12 @@ import {
   prepareEmbeddedAttemptSessionBoundary,
   prepareEmbeddedAttemptSessionManager,
 } from "./attempt-session-prepare.js";
+import { createEmbeddedAttemptSessionResources } from "./attempt-session-settle.js";
 import { createEmbeddedAttemptTranscriptLifecycle } from "./attempt-transcript-lifecycle.js";
 import { buildRuntimeContextCustomMessage } from "./runtime-context-prompt.js";
 import type { EmbeddedRunAttemptParams } from "./types.js";
 
-export async function appendCompletedToolWork(
+async function appendCompletedToolWork(
   manager: SessionManager,
   runId: string,
   beforeNested?: () => void | Promise<void>,
@@ -85,7 +89,7 @@ export async function appendCompletedToolWork(
   await original.appendCustomEntryAsync("openclaw.cache-ttl", { timestamp: 4 });
 }
 
-export async function appendOversizedCacheSnapshot(manager: SessionManager) {
+async function appendOversizedCacheSnapshot(manager: SessionManager) {
   const state = createToolResultPromptProjectionState();
   state.frozen.add("prior-result");
   state.sourceHashByKey.set("prior-result", "synthetic-source");
@@ -98,7 +102,7 @@ export async function appendOversizedCacheSnapshot(manager: SessionManager) {
 }
 
 export async function withInterruptedTurn(
-  appendOnlyRuntimeContext: boolean,
+  persistedRuntimeContext: boolean,
   run: (fixture: {
     attempt: EmbeddedRunAttemptParams;
     prepare: (
@@ -109,6 +113,7 @@ export async function withInterruptedTurn(
     revoke: () => void;
   }) => Promise<void>,
   options: {
+    runId?: string;
     interruptedTurn?: boolean;
     partialText?: string;
     toolProgress?: boolean;
@@ -118,15 +123,19 @@ export async function withInterruptedTurn(
     selectedOwner?: boolean;
     sharedStore?: boolean;
     admittedReceipt?: boolean;
+    sourceReply?: { final?: boolean; runId?: string };
+    retryInput?: Partial<UserTurnInput>;
+    provenance?: UserTurnInput["provenance"];
   } = {},
 ) {
   await withOpenClawTestState({ label: "interrupted-keyed-replay" }, async (state) => {
-    const runId = "interrupted-keyed-replay";
+    const sessionId = "interrupted-keyed-replay";
+    const runId = options.runId ?? sessionId;
     const agentId = options.sharedStore ? "ops" : "main";
     const target = {
       agentId,
-      sessionId: runId,
-      sessionKey: `agent:${agentId}:${runId}`,
+      sessionId,
+      sessionKey: `agent:${agentId}:${sessionId}`,
       storePath: options.sharedStore
         ? state.statePath("shared.sqlite")
         : path.join(state.agentDir("main"), "openclaw-agent.sqlite"),
@@ -138,15 +147,21 @@ export async function withInterruptedTurn(
       sessionId: target.sessionId,
       updatedAt: 1,
       lifecycleRevision: "current-generation",
-      activeWriterRunId: runId,
+      // The admitted writer fence normalizes its pin; the request run ID remains opaque.
+      activeWriterRunId: runId.trim(),
     });
-    const makeRecorder = () =>
+    const makeRecorder = (retry = false) =>
       createUserTurnTranscriptRecorder({
         target: { ...target, sessionEntry: undefined },
-        input: { text: "Finish this exact turn", timestamp: 1, idempotencyKey: `${runId}:user` },
+        input: {
+          text: "Finish this exact turn",
+          timestamp: 1,
+          idempotencyKey: `${runId}:user`,
+          provenance: options.provenance,
+          ...(retry ? options.retryInput : {}),
+        },
       });
     if (options.settledPrefix) {
-      // A completed earlier turn that fenced current-turn reads must still see.
       const seed = await SessionManager.openAsync(target, state.workspaceDir);
       await seed.appendMessageAsync({
         role: "user",
@@ -175,7 +190,7 @@ export async function withInterruptedTurn(
         timestamp: 1,
       }),
     );
-    if (appendOnlyRuntimeContext) {
+    if (persistedRuntimeContext) {
       const carrier = buildRuntimeContextCustomMessage("Original runtime context")!;
       await original.appendCustomMessageEntryAsync(
         carrier.customType,
@@ -197,6 +212,19 @@ export async function withInterruptedTurn(
         firstKeptEntryId,
         9_000,
       );
+    }
+    if (options.sourceReply) {
+      await persistInternalSourceReply({
+        cfg: { session: { store: target.storePath } },
+        agentId,
+        sessionKey: target.sessionKey,
+        expectedSessionId: target.sessionId,
+        runId: options.sourceReply.runId ?? runId,
+        sourceReplyFinal: options.sourceReply.final,
+        payload: { text: "Still working after restart." },
+        idempotencyKey: `${runId}:progress`,
+      });
+      await original.reloadPersistedTranscriptAsync();
     }
     if (options.toolProgress) {
       await appendCompletedToolWork(original, runId);
@@ -226,11 +254,11 @@ export async function withInterruptedTurn(
         );
       });
     }
-    previous.finishPendingInput!("interrupted");
+    previous.releasePendingInput!();
     rotateAgentEventLifecycleGeneration();
     await closeOpenClawAgentDatabasesAsync();
     closeOpenClawAgentDatabasesForTest();
-    const recorder = makeRecorder();
+    const recorder = makeRecorder(true);
     await recorder.stageApproved!({ runId, assertCurrent: () => {} });
     if (options.admittedReceipt) {
       recorder.markRuntimePersisted(
@@ -245,6 +273,7 @@ export async function withInterruptedTurn(
     const attempt = {
       config: {},
       contextTokenBudget: 8000,
+      timeoutMs: 120_000,
       model: testModel,
       modelId: testModel.id,
       provider: testModel.provider,
@@ -267,6 +296,13 @@ export async function withInterruptedTurn(
       throw new Error("Replay fixture requires a selected worker reader");
     }
     let active = true;
+    const runAbortController = new AbortController();
+    const assertCurrent = () => {
+      runAbortController.signal.throwIfAborted();
+      if (!active) {
+        throw new Error("original writer closed");
+      }
+    };
     const withOwnedTranscriptWrite = <T>(operation: () => Promise<T> | T) =>
       withOwnedSessionTranscriptWrites(
         {
@@ -277,9 +313,7 @@ export async function withInterruptedTurn(
           },
           sessionReader,
           assertCommitAllowed: () => {
-            if (!active) {
-              throw new Error("original writer closed");
-            }
+            assertCurrent();
           },
           withTranscriptWrite: (write) => lifecycle.withTranscriptWrite(write),
         },
@@ -296,18 +330,20 @@ export async function withInterruptedTurn(
           prepareEmbeddedAttemptSessionManager({
             ...extra,
             attempt,
+            assertCurrent: extra?.assertCurrent ?? assertCurrent,
             agentDir: state.agentDir("main"),
             effectiveCwd: state.workspaceDir,
             effectiveWorkspace: state.workspaceDir,
             onSessionManagerCreated: onCreated ?? (() => {}),
-            replayAllowedToolNames: new Set(["read"]),
             resolveActiveContextEnginePluginId: () => undefined,
+            runAbortSignal: extra?.runAbortSignal ?? runAbortController.signal,
             sessionAgentId: target.agentId,
+            sessionTarget: target,
             withOwnedTranscriptWrite,
           }),
       });
     } finally {
-      recorder.finishPendingInput!("interrupted");
+      recorder.finishPendingInput!("interrupted", "failed");
       await lifecycle.dispose();
       await selected?.databaseClaim.release();
       clearEmbeddedSessionPromptStates([target.sessionId]);
@@ -317,24 +353,34 @@ export async function withInterruptedTurn(
 
 export async function withReplaySession(
   fixture: Parameters<Parameters<typeof withInterruptedTurn>[1]>[0],
-  appendOnlyRuntimeContext: boolean,
-  run: (session: AgentSession, submit: () => Promise<void>) => Promise<void>,
+  run: (
+    session: AgentSession,
+    submit: () => Promise<void>,
+    manager: SessionManager,
+    currentInput: ReturnType<
+      typeof createEmbeddedAttemptSessionResources
+    >["getCurrentUserMessages"],
+  ) => Promise<void>,
   options: {
     beforeStart?: () => Promise<unknown>;
     afterReplayPreparation?: () => Promise<unknown>;
     recovery?: "retry" | "compaction";
+    compactionReserveTokens?: number;
     images?: ImageContent[];
+    withoutPendingInput?: boolean;
+    customTools?: NonNullable<Parameters<typeof createTestSession>[0]>["customTools"];
   } = {},
 ) {
   const { attempt, target, prepare } = fixture;
   const prepared = await prepare();
-  const handlers = new Map<string, Array<(...args: unknown[]) => Promise<unknown>>>();
-  if (options.beforeStart) {
-    handlers.set("before_agent_start", [options.beforeStart]);
-  }
-  if (options.recovery === "compaction") {
-    handlers.set("session_before_compact", [
-      async (event) => {
+  const handlers: ExtensionFactory = (api) => {
+    if (options.beforeStart) {
+      api.on("before_agent_start", async () => {
+        await options.beforeStart?.();
+      });
+    }
+    if (options.recovery === "compaction") {
+      api.on("session_before_compact", async (event) => {
         const { preparation } = event as {
           preparation: { firstKeptEntryId: string; tokensBefore: number };
         };
@@ -345,16 +391,17 @@ export async function withReplaySession(
             tokensBefore: preparation.tokensBefore,
           },
         };
-      },
-    ]);
-  }
+      });
+    }
+  };
   const { session } = await createTestSession({
     sessionManager: prepared.sessionManager,
-    resourceLoader: createResourceLoader(handlers),
+    customTools: options.customTools,
+    resourceLoader: await createResourceLoader(handlers),
     settingsManager: SettingsManager.inMemory({
       compaction: {
         enabled: options.recovery === "compaction",
-        reserveTokens: 0,
+        reserveTokens: options.compactionReserveTokens ?? 0,
         keepRecentTokens: 1,
       },
       retry: { enabled: options.recovery === "retry", baseDelayMs: 1 },
@@ -368,7 +415,6 @@ export async function withReplaySession(
   try {
     await prepareEmbeddedAttemptSessionBoundary({
       activeSession: session,
-      appendOnlyRuntimeContext,
       attempt,
       ...prepared.userMessageBoundary,
       isRawModelRun: false,
@@ -381,12 +427,10 @@ export async function withReplaySession(
       submitEmbeddedAttemptPrompt({
         attempt,
         activeSession: session,
-        appendOnlyRuntimeContext,
         contextTokenBudget: 8000,
         images: options.images ?? [],
         modelPrompt: attempt.prompt,
         onFinalPromptText: () => {},
-        onSteeringAcknowledged: () => {},
         persistToolResultProjections: async () => {},
         runtimeOnly: false,
         systemPrompt: "",
@@ -394,15 +438,20 @@ export async function withReplaySession(
         toolResultMaxChars: 4000,
         toolResultPromptProjectionState: promptState.toolResults,
         trajectoryRecorder: null,
-        transcriptLeafId: prepared.sessionManager.getLeafId(),
         transcriptPrompt: attempt.prompt,
         runtimeContextMessage: buildRuntimeContextCustomMessage("Current runtime context"),
         promptActiveSession: (text, opts) =>
-          attempt.userTurnTranscriptRecorder!.withPendingInput!(() =>
-            session.prompt(text, { ...opts, expandPromptTemplates: false }),
-          ),
+          options.withoutPendingInput
+            ? session.prompt(text, { ...opts, expandPromptTemplates: false })
+            : attempt.userTurnTranscriptRecorder!.withPendingInput!(() =>
+                session.prompt(text, { ...opts, expandPromptTemplates: false }),
+              ),
       });
-    await run(session, submit);
+    const resources = createEmbeddedAttemptSessionResources(new AbortController().signal);
+    resources.resources.session = session;
+    resources.resources.getUserTranscriptContexts =
+      prepared.userMessageBoundary.getUserTranscriptContexts;
+    await run(session, submit, prepared.sessionManager, resources.getCurrentUserMessages);
   } finally {
     session.dispose();
   }

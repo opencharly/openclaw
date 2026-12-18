@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { EngineConnection } from "../infra/sql-connection.js";
 import {
   deleteConfigMachineState,
   updateConfigMachineState,
@@ -6,7 +6,6 @@ import {
 import { readConfigMachineStateRowInDatabase } from "./config-machine-state.js";
 import {
   ONBOARDING_RECOMMENDATIONS_STATE_KEY_PREFIX,
-  OnboardingRecommendationMatchesSchema,
   type OnboardingRecommendationsRecord,
   type PreparedOnboardingRecommendationOffer,
   type AcknowledgeOnboardingRecommendationsParams,
@@ -21,15 +20,12 @@ import type {
 } from "./worker-operation-registry.js";
 
 export function readOnboardingRecommendationsInDatabase(
-  db: DatabaseSync,
+  db: EngineConnection,
   configKey: string,
 ): OnboardingRecommendationsRecord | null {
   const row = readConfigMachineStateRowInDatabase(db, configKey);
-  // SAFETY: The mutation kernels below own this persisted record shape; matches are validated next.
-  const record = row ? (JSON.parse(row.value_json) as OnboardingRecommendationsRecord) : null;
-  return record
-    ? { ...record, matches: OnboardingRecommendationMatchesSchema.parse(record.matches) }
-    : null;
+  // SAFETY: Offer and pending-update admission validate matches before the owning kernels persist them.
+  return row ? (JSON.parse(row.value_json) as OnboardingRecommendationsRecord) : null;
 }
 
 function matchesExpectedOnboardingRecommendations(
@@ -57,8 +53,6 @@ function writeOnboardingRecommendationsOffer(
   return updateConfigMachineState<OnboardingRecommendationsRecord>(
     configKey,
     (existing) => {
-      // Once the user answers, concurrent or stale offer completions must not
-      // clear acceptance and make later onboarding runs ask again.
       if (typeof existing?.acceptedAt === "number") {
         return existing;
       }

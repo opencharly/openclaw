@@ -1,15 +1,14 @@
-// Machine-state mutations own serialization and the shared write transaction.
-import type { DatabaseSync } from "node:sqlite";
 import {
   executeSqliteQuerySync,
   executeSqliteQueryTakeFirstSync,
   getNodeSqliteKysely,
 } from "../infra/kysely-sync.js";
+import type { EngineConnection } from "../infra/sql-connection.js";
 import {
   normalizeConfigMachineStateKey,
   publishConfigMachineStateRow,
   type ConfigMachineStateDatabase,
-} from "./config-machine-state.js";
+} from "./config-machine-state-row.js";
 import {
   runOpenClawStateWriteTransaction,
   type OpenClawStateDatabaseOptions,
@@ -25,7 +24,7 @@ function serializeStateValue(value: unknown): string {
 }
 
 function publishMachineStateWrite<T>(
-  database: DatabaseSync,
+  database: EngineConnection,
   stateKey: string,
   valueJson: string | undefined,
   write: () => T,
@@ -42,7 +41,7 @@ function publishMachineStateWrite<T>(
 }
 
 function upsertConfigMachineState(
-  database: DatabaseSync,
+  database: EngineConnection,
   stateKey: string,
   valueJson: string,
   now: number,
@@ -76,29 +75,21 @@ export function writeConfigMachineState(
   );
 }
 
-/** Write an owner-held value on its existing admitted transaction connection. */
 export function writeConfigMachineStateInDatabase(
-  database: DatabaseSync,
-  key: string,
+  database: EngineConnection,
+  stateKey: string,
   value: unknown,
 ): number {
   const now = Date.now();
-  upsertConfigMachineState(
-    database,
-    normalizeConfigMachineStateKey(key),
-    serializeStateValue(value),
-    now,
-  );
+  upsertConfigMachineState(database, stateKey, serializeStateValue(value), now);
   return now;
 }
 
-/** Atomically update one machine-state value from its current database value. */
 export function updateConfigMachineState<T>(
   key: string,
   update: (current: T | undefined) => T,
   options?: OpenClawStateDatabaseOptions,
 ): T;
-/** Returning undefined removes the key within the same compare-and-update transaction. */
 export function updateConfigMachineState<T>(
   key: string,
   update: (current: T | undefined) => T | undefined,
@@ -118,21 +109,20 @@ export function updateConfigMachineState<T>(
   );
 }
 
-/** Update an already-normalized key on the caller's admitted transaction connection. */
 export function updateConfigMachineStateInDatabase<T>(
-  database: DatabaseSync,
+  database: EngineConnection,
   stateKey: string,
   update: (current: T | undefined) => T,
   now: number,
 ): T;
 export function updateConfigMachineStateInDatabase<T>(
-  database: DatabaseSync,
+  database: EngineConnection,
   stateKey: string,
   update: (current: T | undefined) => T | undefined,
   now: number,
 ): T | undefined;
 export function updateConfigMachineStateInDatabase<T>(
-  database: DatabaseSync,
+  database: EngineConnection,
   stateKey: string,
   update: (current: T | undefined) => T | undefined,
   now: number,
@@ -160,7 +150,6 @@ export function updateConfigMachineStateInDatabase<T>(
   return value;
 }
 
-/** Delete one machine-state value, reporting whether a stored value existed. */
 export function deleteConfigMachineState(
   key: string,
   options: OpenClawStateDatabaseOptions = {},
@@ -183,7 +172,6 @@ export function deleteConfigMachineState(
   );
 }
 
-/** Import retired config values without replacing newer canonical database state. */
 export function importConfigMachineState(
   entries: ReadonlyArray<readonly [key: string, value: unknown]>,
   options: OpenClawStateDatabaseOptions = {},

@@ -2,8 +2,11 @@ import { EventEmitter } from "node:events";
 import { afterEach, expect, it, vi } from "vitest";
 import { createDeferred } from "../../test/helpers/promise.js";
 import { trackAsyncWork } from "../shared/async-work-scope.js";
+import { updateRepairWorkerMessageSchema as releasedUpdateRepairWorkerMessageSchema } from "./test-fixtures/update-repair-protocol.v2026-9-4.js";
+import type { UpdateRepairWorkerMessage } from "./update-repair-protocol.js";
 
 const runtime = vi.hoisted(() => ({ run: vi.fn(), close: vi.fn(async () => {}) }));
+const schemaParse = vi.hoisted(() => ({ parse: (value: unknown) => value as unknown }));
 // mock-isolation: The fake child must not acquire the host CLI scope, plugin resource owners, or process-lifetime job.
 vi.mock("../cli/runtime-cleanup-scope.js", () => ({
   withCliProcessScope: (run: () => unknown) => run(),
@@ -18,21 +21,30 @@ vi.mock("./update-repair-turn-worker.js", () => ({ runDelegatedUpdateRepairTurn:
 vi.mock("./update-repair-protocol.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./update-repair-protocol.js")>()),
   UPDATE_REPAIR_IPC_MAX_BYTES: 65536,
-  updateRepairParentMessageSchema: { parse: (value: unknown) => value },
+  updateRepairParentMessageSchema: { parse: (value: unknown) => schemaParse.parse(value) },
 }));
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.resetAllMocks();
+  schemaParse.parse = (value: unknown) => value as unknown;
 });
 
-it("joins accepted cancellation cleanup before releasing IPC and native state", async () => {
+function expectFailure(sent: UpdateRepairWorkerMessage[]) {
+  const stopped = sent.find((m) => m.type === "event" && m.event.type === "stopped");
+  const result = sent.find((m) => m.type === "result")?.result;
+  expect(stopped).toMatchObject({
+    event: { type: "stopped", status: "aborted", reason: result?.reason },
+  });
+  expect(result?.status).toBe("aborted");
+  return result;
+}
+
+async function startChild() {
   vi.resetModules();
   const events = new EventEmitter();
-  const entered = createDeferred();
-  const returned = createDeferred();
-  const tail = createDeferred();
-  const disconnected = createDeferred();
   const ready = createDeferred();
+  const closed = createDeferred();
+  const sent: UpdateRepairWorkerMessage[] = [];
   const child = {
     ...process,
     connected: true,
@@ -40,9 +52,10 @@ it("joins accepted cancellation cleanup before releasing IPC and native state", 
     on: events.on.bind(events),
     once: events.once.bind(events),
     off: events.off.bind(events),
-    stdin: { destroy: vi.fn() },
+    stdin: { destroy: vi.fn(() => closed.resolve()) },
     stderr: { write: vi.fn() },
-    send: vi.fn((message: { type: string }, callback: (error: Error | null) => void) => {
+    send: vi.fn((message: UpdateRepairWorkerMessage, callback: (error: Error | null) => void) => {
+      sent.push(message);
       if (message.type === "ready") {
         ready.resolve();
       }
@@ -51,26 +64,32 @@ it("joins accepted cancellation cleanup before releasing IPC and native state", 
     }),
     disconnect: vi.fn(() => {
       child.connected = false;
-      disconnected.resolve();
     }),
     exit: vi.fn(() => {
       throw new Error("unexpected forced exit");
     }),
   };
   child.exitCode = undefined;
+  vi.stubGlobal("process", child);
+  await import("./update-repair.worker.js");
+  await ready.promise;
+  return { child, events, closed, sent };
+}
+
+it("joins accepted cancellation cleanup before releasing IPC and native state", async () => {
+  const entered = createDeferred();
+  const returned = createDeferred();
+  const tail = createDeferred();
   runtime.run.mockImplementation(async (_message, _env, signal: AbortSignal) => {
     entered.resolve();
     await new Promise<void>((resolve) => {
       signal.addEventListener("abort", () => resolve(), { once: true });
     });
-    // A bounded agent cleanup can return before its retained tail settles.
     void trackAsyncWork(() => tail.promise);
     returned.resolve();
     return { status: "aborted", reason: "parent gone" };
   });
-  vi.stubGlobal("process", child);
-  await import("./update-repair.worker.js");
-  await ready.promise;
+  const { child, events, closed } = await startChild();
   events.emit("message", { type: "turn" });
   await entered.promise;
   child.connected = false;
@@ -80,11 +99,49 @@ it("joins accepted cancellation cleanup before releasing IPC and native state", 
   expect(child.stdin.destroy).not.toHaveBeenCalled();
   events.emit("message", { type: "turn" });
   expect(runtime.run).toHaveBeenCalledOnce();
-  // Use stdin closure as the terminal receipt because the peer already disconnected.
-  child.stdin.destroy.mockImplementation(() => disconnected.resolve());
   tail.resolve();
-  await disconnected.promise;
+  await closed.promise;
   expect(runtime.close).toHaveBeenCalledOnce();
   expect(child.exitCode).toBe(1);
   expect(child.exit).not.toHaveBeenCalled();
+});
+
+it("emits a stopped event and result message when the delegated turn fails", async () => {
+  runtime.run.mockRejectedValue(new Error("turn exploded"));
+  const { child, events, closed, sent } = await startChild();
+  events.emit("message", { type: "turn" });
+  await closed.promise;
+  expect(expectFailure(sent)).toMatchObject({ reason: "turn exploded" });
+  expect(child.exitCode).toBe(1);
+  expect(child.exit).not.toHaveBeenCalled();
+});
+
+it("bounds parse-error reasons and emits responses the released parser accepts", async () => {
+  const realProtocol = await vi.importActual<typeof import("./update-repair-protocol.js")>(
+    "./update-repair-protocol.js",
+  );
+  schemaParse.parse = (value: unknown) => realProtocol.updateRepairParentMessageSchema.parse(value);
+  const malformed = {
+    type: "turn",
+    runId: 123,
+    target: "nope",
+    executor: 5,
+    prompt: { o: 1 },
+    wallClockMs: "x",
+    timeoutMs: "y",
+    maxToolCalls: "z",
+  };
+  const parsed = realProtocol.updateRepairParentMessageSchema.safeParse(malformed);
+  expect(parsed.error?.message.length).toBeGreaterThan(1024);
+
+  const { child, events, closed, sent } = await startChild();
+  events.emit("message", malformed);
+  await closed.promise;
+  const result = expectFailure(sent);
+  expect(result?.reason?.length ?? 0).toBeLessThanOrEqual(1024);
+  expect(result?.finalValidation.summary.length).toBeLessThanOrEqual(1024);
+  for (const message of sent) {
+    expect(releasedUpdateRepairWorkerMessageSchema.safeParse(message).success).toBe(true);
+  }
+  expect(child.exitCode).toBe(1);
 });

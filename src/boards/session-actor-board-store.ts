@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { SessionActorStorageBinding } from "../config/sessions/session-actor-storage-binding.js";
+import { readSessionActorStorageResult } from "../config/sessions/session-actor-storage-result.js";
 import { restoreBoardError } from "./board-store-errors.js";
 import type {
   BoardSessionTarget,
@@ -10,7 +11,6 @@ import type {
 } from "./board-store.js";
 import type { SessionActorBoardWrites } from "./session-actor-board-contract.js";
 
-/** The routing owner supplies the already-acquired actor; this store never acquires a backend. */
 export function createSessionActorBoardStore(
   resolve: (target: BoardSessionTarget) => SessionActorStorageBinding,
 ): BoardStore {
@@ -25,7 +25,7 @@ export function createSessionActorBoardStore(
     if (outcome.kind === "rolled-back") {
       throw restoreBoardError(Object.assign(new Error(outcome.error.message), outcome.error));
     }
-    return outcome.value;
+    return readSessionActorStorageResult(outcome);
   };
   const readSnapshot = async <T>(
     target: BoardSessionTarget,
@@ -39,7 +39,6 @@ export function createSessionActorBoardStore(
       },
       binding.authority,
     );
-    // A disclosure uses current membership; detached content may be an older committed snapshot.
     binding.actor.snapshot(binding.authority);
     return await consume(value);
   };
@@ -90,7 +89,6 @@ export function createSessionActorBoardStore(
       const binding = resolve(input);
       let params = structuredClone(input);
       const content = params.content;
-      // Source permission preparation can reenter the actor and must stay outside its FIFO.
       if (
         content.kind === "mcp-app" &&
         content.interactive &&

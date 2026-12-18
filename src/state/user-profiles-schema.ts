@@ -1,8 +1,10 @@
-import type { DatabaseSync } from "node:sqlite";
 import { executeSqliteQuerySync, getNodeSqliteKysely } from "../infra/kysely-sync.js";
 import { generateSecureUuid } from "../infra/secure-random.js";
+import { isPostgresSqlConnection } from "../infra/sql-connection.js";
+import type { EngineConnection } from "../infra/sql-connection.js";
 import { stageSqliteTransactionState } from "../infra/sqlite-post-commit.js";
 import { createSqliteSchemaEnsurer } from "../infra/sqlite-schema-ensure.js";
+import { ensureStatePostgresFragment } from "./openclaw-state-db-engine.js";
 import { ensureColumn, tableHasColumn } from "./openclaw-state-db-schema-helpers.js";
 import {
   openOpenClawStateDatabase,
@@ -17,8 +19,6 @@ import {
 } from "./user-profile-mutation.js";
 import type { UserProfilesDatabase, UserProfileOwnerErrorCode } from "./user-profiles.types.js";
 
-// Canonical additive schema for durable user profiles. Kept feature-local so
-// ordinary shared-state opens do not create identity tables until they are used.
 const ensureUserProfileTables = createSqliteSchemaEnsurer(
   () => getOpenClawStateFeatureSchemaSql("user_profiles"),
   {
@@ -28,12 +28,14 @@ const ensureUserProfileTables = createSqliteSchemaEnsurer(
 );
 
 const ensureUserProfileIdentityIndexes = createSqliteSchemaEnsurer(
-  () =>
-    getOpenClawStateFeatureSchemaSql("user_profile_identities", {
+  () => {
+    const schema = getOpenClawStateFeatureSchemaSql("user_profile_identities", {
       endMarker: "ON user_profile_identities(authorization_id);",
-    }),
+    });
+    return schema.slice(schema.indexOf("CREATE INDEX"));
+  },
   {
-    tables: ["user_profile_identities"],
+    tables: [],
     indexes: [
       "idx_user_profile_identities_profile_id",
       "idx_user_profile_identities_authorization",
@@ -68,16 +70,15 @@ export class UserProfileOwnerError extends Error {
   }
 }
 
-const ensuredDatabases = new WeakSet<DatabaseSync>();
+const ensuredDatabases = new WeakSet<EngineConnection>();
 
-function rememberEnsuredSchema(database: DatabaseSync, cache: WeakSet<DatabaseSync>): void {
+function rememberEnsuredSchema(database: EngineConnection, cache: WeakSet<EngineConnection>): void {
   if (cache.has(database)) {
     return;
   }
   const remember = () => {
     cache.add(database);
   };
-  // A nested ensure is valid in its transaction but must disappear with its savepoint.
   if (
     !stageSqliteTransactionState(database, {
       stage: remember,
@@ -100,12 +101,18 @@ export function ensureUserProfilesSchema(
   }
   runUserProfileWriteTransaction(
     ({ db }) => {
-      ensureUserProfileTables(db);
+      if (isPostgresSqlConnection(db)) {
+        ensureStatePostgresFragment(db, "user_profiles");
+      } else {
+        ensureUserProfileTables(db);
+      }
       ensureColumn(db, "user_profile_identities", "canonical_login TEXT");
+      ensureColumn(db, "user_profile_identities", "verified_email_json TEXT");
       ensureColumn(db, "user_profile_identities", "authorization_id TEXT");
       ensureColumn(db, "user_profile_identities", "authorization_basis_json TEXT");
-      // Legacy identity tables need the authorization column before its index.
-      ensureUserProfileIdentityIndexes(db);
+      if (!isPostgresSqlConnection(db)) {
+        ensureUserProfileIdentityIndexes(db);
+      }
       ensureColumn(db, "user_profiles", "primary_github_account_id INTEGER");
       ensureColumn(db, "user_profile_emails", "binding_id TEXT");
       const kysely = getNodeSqliteKysely<UserProfilesDatabase>(db);
@@ -139,7 +146,6 @@ export function ensureUserProfilesSchema(
     options,
     { operationLabel: "user-profiles.schema.ensure" },
   );
-  // A rolled-back ensure must retry rather than caching a missing table/column.
   rememberEnsuredSchema(database.db, ensuredDatabases);
 }
 

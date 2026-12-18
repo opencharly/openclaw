@@ -1,6 +1,5 @@
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
-// Discord tests cover transcripts source plugin behavior.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Guild, RequestClient } from "../internal/discord.js";
 import {
@@ -101,10 +100,7 @@ describe("discordVoiceTranscriptsSourceProvider", () => {
   });
 
   it("authorizes the resolved target with the native voice policy", async () => {
-    const guild = new Guild<true>(
-      { rest: new RequestClient("token-primary"), fetchUser: vi.fn() },
-      "g1",
-    );
+    const guild = new Guild<true>({ rest: new RequestClient("token-primary") }, "g1");
     vi.spyOn(guild, "name", "get").mockReturnValue("Guild One");
     registerManager({
       accountId: "primary",

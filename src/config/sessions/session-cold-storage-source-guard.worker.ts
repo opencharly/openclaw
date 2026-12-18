@@ -3,7 +3,7 @@ import {
   throwSqliteLifecycleErrors,
 } from "../../infra/sqlite-lifecycle-errors.js";
 import { runSqliteReadOperationSync } from "../../infra/sqlite-schema-facts.js";
-import { runSqliteDeferredTransactionSync } from "../../infra/sqlite-transaction.js";
+import { runSqliteReadSnapshotSync } from "../../infra/sqlite-transaction.js";
 import {
   assertExistingDatabaseIdentity,
   readDatabasePathIdentitySync,
@@ -38,7 +38,6 @@ export class SessionColdSourceRefusedError extends Error {
   }
 }
 
-/** Admit foreign readers before taking the restoration writer, never across a read snapshot. */
 export function prepareSessionColdSourceGuard(
   target: OpenClawAgentDatabaseOptions & { path: string },
   sources: readonly SessionSourcePredicate[] = [],
@@ -48,7 +47,7 @@ export function prepareSessionColdSourceGuard(
     ? readDatabasePathIdentitySync(target.path).key
     : undefined;
   const isForeign = ({ source }: SessionSourcePredicate) =>
-    source.path !== target.path && `file:${String(source.databaseIdentity)}` !== targetIdentity;
+    source.path !== target.path && `file:${source.databaseIdentity}` !== targetIdentity;
   const readers = new Map<string, OpenClawAgentReadOnlyDatabaseHandle | undefined>();
   const close = () => {
     const errors: unknown[] = [];
@@ -64,7 +63,7 @@ export function prepareSessionColdSourceGuard(
   try {
     for (const predicate of sources.filter(isForeign)) {
       const { source } = predicate;
-      const key = String(source.databaseIdentity);
+      const key = source.databaseIdentity;
       if (!readers.has(key)) {
         const opened = openOpenClawAgentDatabaseReadOnly({
           agentId: source.agentId,
@@ -93,9 +92,9 @@ export function prepareSessionColdSourceGuard(
     const validation: SessionSourceValidation = { conversationMatches: [] };
     for (const [index, predicate] of sources.entries()) {
       const foreign = isForeign(predicate);
-      const foreignReader = readers.get(String(predicate.source.databaseIdentity));
+      const foreignReader = readers.get(predicate.source.databaseIdentity);
       const expected = {
-        key: `file:${String(predicate.source.databaseIdentity)}`,
+        key: `file:${predicate.source.databaseIdentity}`,
         birthtime: predicate.source.databaseBirthtime,
       };
       try {
@@ -116,7 +115,7 @@ export function prepareSessionColdSourceGuard(
       const readPredicate = () =>
         readSessionSourceValidation(reader, [predicate], undefined, foreign ? undefined : entries);
       const current = foreign
-        ? runSqliteDeferredTransactionSync(reader.db, () =>
+        ? runSqliteReadSnapshotSync(reader.db, () =>
             runSqliteReadOperationSync(reader.db, readPredicate),
           )
         : readPredicate();
@@ -153,7 +152,6 @@ export function prepareSessionColdSourceGuard(
   };
 }
 
-/** Keep the write-owner predicate out of the shared read worker's import closure. */
 export function readSessionColdLockedValidation(
   params: {
     database: OpenClawAgentDatabase;
@@ -169,7 +167,6 @@ export function readSessionColdLockedValidation(
     fence.expectedOwner !== undefined ||
     fence.expectedLifecycleRevision !== undefined ||
     fence.expectedWriterRunId !== undefined;
-  // Unfenced locks can read historical or orphaned windows without a current entry.
   const entry = fenced ? readSessionEntryRow(database, sessionKey)?.entry : undefined;
   const entries = fenced ? new Map([[sessionKey, entry]]) : undefined;
   const sourceValidation = sourceGuard

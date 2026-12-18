@@ -13,10 +13,12 @@ const RETIRED_NODE_WORKER_SUPERVISOR_PROTOCOL_FEATURES = [
   "node-worker-supervisor-v5",
 ] as const;
 export const NODE_WORKER_BUNDLE_RETENTION_VERSION = 1;
+export const NODE_WORKER_BUNDLE_PREFETCH_VERSION = 1;
 export const NODE_WORKER_BUNDLE_STATUS_VERSION = 1;
 export const NODE_WORKER_PORTAL_STREAM_VERSION = 1;
 export const NODE_WORKER_ENVIRONMENT_SESSION_VERSION = 1;
 export const NODE_WORKER_STATUS_WAIT_VERSION = 1;
+export const NODE_WORKER_REQUESTER_PROCESS_STOP_VERSION = 1;
 export const NODE_WORKER_PREPARED_WORKSPACE_VERSION = 1;
 export const NODE_WORKER_NATIVE_INFERENCE_VERSION = 1;
 export const NODE_WORKER_INFERENCE_SETUP_ERROR =
@@ -26,11 +28,10 @@ export const NODE_WORKER_INFERENCE_SETUP_ERROR =
   "If the node runs an older OpenClaw version, update it first.";
 export const NODE_WORKER_PROMPT_CONTEXT_VERSION = 1;
 export const NODE_WORKER_HOST_DISABLED_REASON_MAX_LENGTH = 1_024;
-// Couples the lease owner with foreground tree ownership; neither rolls out alone.
+export const NODE_WORKSPACE_RESULT_VERSION = 2;
+export const NODE_WORKSPACE_GIT_INSPECTION_VERSION = 1;
 export const NODE_WORKER_WORKSPACE_QUIESCENCE_VERSION = 1;
 
-// Supervisors predating launchToolNames admit this closed vocabulary: OpenClaw 2026.9.6
-// is the only published release that passes the worker-turn launch gate. Retire with the next dialect.
 const LEGACY_NODE_WORKER_LAUNCH_TOOL_NAMES = Object.freeze([
   "read",
   "write",
@@ -83,15 +84,23 @@ const WorkerHost = z
       capacity: CapacitySnapshot,
       bundlePrewarm: z.literal(WORKER_BUNDLE_PREWARM_VERSION).optional(),
       bundleRetention: z.literal(NODE_WORKER_BUNDLE_RETENTION_VERSION).optional(),
+      bundlePrefetch: z.literal(NODE_WORKER_BUNDLE_PREFETCH_VERSION).optional(),
       bundleStatus: z.literal(NODE_WORKER_BUNDLE_STATUS_VERSION).optional(),
       portalStream: z.literal(NODE_WORKER_PORTAL_STREAM_VERSION).optional(),
       environmentSession: z.literal(NODE_WORKER_ENVIRONMENT_SESSION_VERSION).optional(),
       statusWait: z.literal(NODE_WORKER_STATUS_WAIT_VERSION).optional(),
+      requesterProcessStop: z.literal(NODE_WORKER_REQUESTER_PROCESS_STOP_VERSION).optional(),
+      deviceFolders: z.literal(true).optional(),
       preparedWorkspace: z.literal(NODE_WORKER_PREPARED_WORKSPACE_VERSION).optional(),
       capturedExecPolicy: z.literal(true).optional(),
+      execMemoryBoundary: z.literal(true).optional(),
+      workspaceResultVersion: z.literal(NODE_WORKSPACE_RESULT_VERSION).optional(),
+      workspaceGitInspection: z.literal(NODE_WORKSPACE_GIT_INSPECTION_VERSION).optional(),
+      publicationIntegration: z.literal(1).optional(),
       workspaceQuiescence: z.literal(NODE_WORKER_WORKSPACE_QUIESCENCE_VERSION).optional(),
       launchToolNames: LaunchToolNames.optional(),
       idleRetention: z.literal(true).optional(),
+      localMcp: z.literal(true).optional(),
       nativeInference: z.literal(NODE_WORKER_NATIVE_INFERENCE_VERSION).optional(),
       promptContext: z.literal(NODE_WORKER_PROMPT_CONTEXT_VERSION).optional(),
     }).refine(
@@ -101,7 +110,6 @@ const WorkerHost = z
     ),
   ])
   .transform((host) => {
-    // Optional undefined values are absent in the reconnect declaration.
     for (const [key, value] of Object.entries(host)) {
       if (value === undefined) {
         Reflect.deleteProperty(host, key);
@@ -122,7 +130,6 @@ const RunnerInventory = z.union([
     workerHost: z.unknown().optional(),
   })
     .refine((value) => Object.keys(value).length <= 2)
-    // Retired payloads never become consent or launch authority; only their marker drives recovery.
     .transform(({ protocolFeatures }) => ({ protocolFeatures })),
   workerProtocolObject({
     protocolFeatures: z.tuple([z.literal(NODE_WORKER_SUPERVISOR_PROTOCOL_FEATURE)]).readonly(),
@@ -131,7 +138,6 @@ const RunnerInventory = z.union([
 ]);
 export type NodeRunnerInventoryDeclaration = z.infer<typeof RunnerInventory>;
 
-/** Parses the closed reconnect-scoped node-host runner declaration. */
 export function parseNodeRunnerInventoryDeclaration(
   value: unknown,
 ): NodeRunnerInventoryDeclaration | null {
@@ -147,25 +153,19 @@ export function formatNodeRunnerInventoryIssue(
     : `device worker node ${nodeId} requires an update before it can host sessions; run ${issue.updateCommand}, then reconnect it (for a headless node, run ${issue.headlessReconnectCommand})`;
 }
 
-class NodeRunnerUpdateRequiredError extends Error {
-  readonly code = "node_runner_update_required";
-
-  constructor(nodeId: string) {
-    super(formatNodeRunnerInventoryIssue(nodeId, NODE_RUNNER_UPDATE_REQUIRED_ISSUE));
-    this.name = "NodeRunnerUpdateRequiredError";
-  }
-}
-
 export function createNodeRunnerInventoryIssueError(
   nodeId: string,
   issue: NodeRunnerInventoryIssue,
 ): Error {
+  const error = new Error(formatNodeRunnerInventoryIssue(nodeId, issue));
   return issue.code === "update-required"
-    ? new NodeRunnerUpdateRequiredError(nodeId)
-    : new Error(formatNodeRunnerInventoryIssue(nodeId, issue));
+    ? Object.assign(error, {
+        code: "node_runner_update_required",
+        name: "NodeRunnerUpdateRequiredError",
+      })
+    : error;
 }
 
-/** Worker execution requires captured policy and the current assignment prompt context. */
 export function resolveNodeWorkerExecutionIssue(
   workerHost: NodeWorkerHostDeclaration,
 ): NodeRunnerInventoryIssue | undefined {

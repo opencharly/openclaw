@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { racePromiseWithAbortSignal } from "../../infra/abort-signal.js";
 import { hasEffectivePairedDeviceRole } from "../../infra/device-pairing.js";
 import type { PairedDevice } from "../../infra/device-pairing.types.js";
 import {
@@ -103,8 +104,6 @@ function hasPairedNodeRole(device: PairedDevice | null): device is PairedDevice 
 
 function isWithinDeviceDormancy(device: PairedDevice, nowMs: number): boolean {
   const disconnectedAtMs = device.nodeSurface?.lastDisconnectedAtMs;
-  // Legacy or crash-interrupted records have no exact disconnect boundary. Keep
-  // them fail-safe dormant until a later connection lifecycle records one.
   return disconnectedAtMs === undefined || nowMs - disconnectedAtMs < DEVICE_WORKER_DORMANCY_MS;
 }
 
@@ -114,7 +113,6 @@ function deviceLeaseId(deviceId: string, operationId: string): string {
   return `device:${deviceHash}:${operationHash.slice(0, 32)}`;
 }
 
-/** Core runtime for already-paired node hosts; pairing remains the durable trust owner. */
 export function createDeviceWorkerRuntime(options: DeviceWorkerRuntimeOptions) {
   const now = options.now ?? Date.now;
   let nodeTransport: NodeWorkerSupervisorTransport | undefined;
@@ -125,7 +123,6 @@ export function createDeviceWorkerRuntime(options: DeviceWorkerRuntimeOptions) {
       nodeTransport?.getCurrentNode(deviceId),
     ]);
     const current = connected && nodeTransport?.isCurrent(connected) ? connected : undefined;
-    // Transport availability is runtime-neutral; only worker-turn placement consumes a slot.
     const unavailableReason = !hasPairedNodeRole(paired)
       ? "unpaired"
       : !current
@@ -169,13 +166,17 @@ export function createDeviceWorkerRuntime(options: DeviceWorkerRuntimeOptions) {
         node: { deviceId },
       };
     },
-    inspect: async ({ profile }) => {
+    inspect: async ({ profile, signal }) => {
+      signal?.throwIfAborted();
       const deviceId = requireDeviceId(profile);
-      const paired = await options.getPairedDevice(deviceId);
+      const paired = await racePromiseWithAbortSignal(options.getPairedDevice(deviceId), signal);
       if (!hasPairedNodeRole(paired)) {
         return { status: "unknown" };
       }
-      const connected = await nodeTransport?.getCurrentNode(deviceId);
+      const connected = await racePromiseWithAbortSignal(
+        Promise.resolve(nodeTransport?.getCurrentNode(deviceId)),
+        signal,
+      );
       if (connected) {
         return { status: "active", sharedHost: true };
       }

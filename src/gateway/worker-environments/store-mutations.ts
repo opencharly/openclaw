@@ -1,6 +1,6 @@
-import type { DatabaseSync } from "node:sqlite";
 import type { Insertable, Updateable } from "kysely";
 import { executeSqliteQueryTakeFirstSync } from "../../infra/kysely-sync.js";
+import type { EngineConnection } from "../../infra/sql-connection.js";
 import type {
   WorkerEnvironmentCredentials,
   WorkerEnvironmentSshFallbackPorts,
@@ -11,7 +11,7 @@ import type { WorkerEnvironmentState } from "./state.js";
 import {
   getRequiredWorkerEnvironment,
   json,
-  listRows,
+  readWorkerEnvironmentRows,
   queryWorkerEnvironmentStore,
 } from "./store-row-codec.js";
 import {
@@ -27,9 +27,7 @@ type RowUpdate = Updateable<WorkerEnvironments>;
 type SshFallbackPortInsert = Insertable<WorkerEnvironmentSshFallbackPorts>;
 type CredentialInsert = Insertable<WorkerEnvironmentCredentials>;
 
-export function nextGlobalOwnerEpoch(db: DatabaseSync): number {
-  // Transcript commit identity is (session, epoch, seq), so an ownership
-  // generation may never be reused when a session moves between environments.
+export function nextGlobalOwnerEpoch(db: EngineConnection): number {
   const latestEnvironment = executeSqliteQueryTakeFirstSync(
     db,
     queryWorkerEnvironmentStore(db)
@@ -50,7 +48,7 @@ export function nextGlobalOwnerEpoch(db: DatabaseSync): number {
   return next;
 }
 export function updateRow(
-  db: DatabaseSync,
+  db: EngineConnection,
   id: string,
   state: WorkerEnvironmentState,
   values: RowUpdate,
@@ -68,7 +66,7 @@ export function updateRow(
   }
 }
 export function updateWorkerEnvironmentRecord(
-  db: DatabaseSync,
+  db: EngineConnection,
   id: string,
   state: WorkerEnvironmentState,
   values: RowUpdate,
@@ -77,7 +75,7 @@ export function updateWorkerEnvironmentRecord(
   return getRequiredWorkerEnvironment(db, id);
 }
 export function replaceSshFallbackPorts(
-  db: DatabaseSync,
+  db: EngineConnection,
   environmentId: string,
   ports: readonly number[],
 ): void {
@@ -102,7 +100,7 @@ export function replaceSshFallbackPorts(
       .values(rows),
   );
 }
-export function revokeCredential(db: DatabaseSync, environmentId: string): void {
+export function revokeCredential(db: EngineConnection, environmentId: string): void {
   executeWorkerEnvironmentWrite(
     db,
     queryWorkerEnvironmentStore(db)
@@ -110,7 +108,7 @@ export function revokeCredential(db: DatabaseSync, environmentId: string): void 
       .where("environment_id", "=", environmentId),
   );
 }
-export function upsertCredential(db: DatabaseSync, credential: CredentialInsert): void {
+export function upsertCredential(db: EngineConnection, credential: CredentialInsert): void {
   const { environment_id: environmentId, ...values } = credential;
   executeWorkerEnvironmentWrite(
     db,
@@ -161,11 +159,18 @@ function compareAttachmentAuthority(
   return left.environmentId < right.environmentId ? -1 : 1;
 }
 
-export function reconcileAttachedSessionOwners(db: DatabaseSync, nowMs: number): string[] {
+export function reconcileAttachedSessionOwners(db: EngineConnection, nowMs: number): string[] {
+  const inventory = readWorkerEnvironmentRows(db);
+  if (inventory.some((row) => row.kind === "unreadable")) {
+    return [];
+  }
   const ownersBySession = new Map<string, WorkerEnvironmentRecord[]>();
   const changed: string[] = [];
-  for (const record of listRows(db)) {
-    // Closing attachments retain physical cleanup scope, not live ownership.
+  for (const row of inventory) {
+    if (row.kind !== "readable") {
+      continue;
+    }
+    const record = row.record;
     if (record.state !== "attached" || record.destroyRequestedAtMs !== null) {
       continue;
     }
@@ -183,7 +188,6 @@ export function reconcileAttachedSessionOwners(db: DatabaseSync, nowMs: number):
     }
     const [, ...duplicates] = owners.toSorted(compareAttachmentAuthority);
     for (const duplicate of duplicates) {
-      // Fence legacy duplicate live owners before startup snapshots them.
       updateRow(db, duplicate.environmentId, "attached", {
         owner_epoch: nextGlobalOwnerEpoch(db),
         state: "idle",

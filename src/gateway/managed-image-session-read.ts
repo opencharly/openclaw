@@ -1,23 +1,20 @@
 import path from "node:path";
 import { extractErrorCode } from "@openclaw/normalization-core/error-coercion";
 import { resolveStateDir } from "../config/paths.js";
+import { withSessionActorStorage } from "../config/sessions/session-actor-storage-acquisition.js";
 import type { SessionExactEntriesWorkerResult } from "../config/sessions/session-entry-read.types.js";
-import {
-  captureIncognitoSessionSource,
-  withIncognitoSessionEntry,
-} from "../config/sessions/session-incognito-binding.js";
 import { captureSessionStoreReadCandidate } from "../config/sessions/session-store-read-candidates.js";
 import { prepareSessionStoreTargetInventory } from "../config/sessions/session-store-target-inventory.js";
 import { prepareSessionStoreTargetInventoryRead } from "../config/sessions/session-store-target-runtime.js";
 import { withSessionHistoryWorkerDatabases } from "../config/sessions/session-transcript-worker-runtime.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { assertExistingDatabaseIdentity } from "../infra/sqlite-worker-identity.js";
+import { isIncognitoSessionKey } from "../routing/session-key.js";
 import { normalizeSessionKeyPreservingOpaquePeerIds } from "../sessions/session-key-utils.js";
 import { SessionMetadataUnavailableError } from "../state/session-metadata-unavailable-error.js";
 import type { SessionTranscriptReadScope } from "./session-transcript-readers.js";
 import { resolveGatewaySessionStoreTargetInWorker } from "./session-utils-store-worker.js";
 
-/** Serving keeps discovery and physical readers alive through response publication. */
 export async function withManagedImageSessionRead<T>(
   params: {
     cfg: OpenClawConfig;
@@ -31,36 +28,54 @@ export async function withManagedImageSessionRead<T>(
 ): Promise<T | null> {
   const { cfg, sessionKey, agentId, stateDir } = params;
   params.assertCurrent();
-  const incognitoScope = {
-    agentId,
-    sessionKey: normalizeSessionKeyPreservingOpaquePeerIds(sessionKey),
-    storePath: cfg.session?.store,
-    env: { ...process.env, OPENCLAW_STATE_DIR: stateDir },
+  const env = {
+    OPENCLAW_STATE_DIR: stateDir,
+    OPENCLAW_PROFILE: process.env.OPENCLAW_PROFILE,
+    OPENCLAW_HOME: process.env.OPENCLAW_HOME,
+    HOME: process.env.HOME,
+    USERPROFILE: process.env.USERPROFILE,
+    PREFIX: process.env.PREFIX,
+    ANDROID_DATA: process.env.ANDROID_DATA,
+    OPENCLAW_SUPERVISOR_MODE: process.env.OPENCLAW_SUPERVISOR_MODE,
   };
-  const binding = captureIncognitoSessionSource(incognitoScope);
-  if (binding) {
-    return withIncognitoSessionEntry(
-      binding,
-      incognitoScope.sessionKey,
-      params.assertCurrent,
-      async (entry, assertCurrent) =>
-        entry && !("kind" in binding)
-          ? consume(
-              {
-                ...incognitoScope,
-                storePath: binding.actor.path,
-                sessionEntry: entry,
-                sessionId: entry.sessionId,
-              },
-              assertCurrent,
-            )
-          : null,
+  const normalizedKey = normalizeSessionKeyPreservingOpaquePeerIds(sessionKey);
+  if (isIncognitoSessionKey(normalizedKey)) {
+    const scope = { agentId, sessionKey: normalizedKey, storePath: cfg.session?.store, env };
+    const assertCurrent = params.assertCurrent;
+    return (
+      (await withSessionActorStorage(
+        scope,
+        {
+          lifetime: { assertCurrent, assertReadable: assertCurrent },
+          authority: { assertCurrent, authorize: assertCurrent },
+        },
+        (binding) => {
+          const entry = binding.actor.snapshot(binding.authority)?.entry;
+          if (!entry) {
+            return null;
+          }
+          return consume(
+            {
+              ...scope,
+              storePath: binding.path,
+              sessionEntry: entry,
+              sessionId: entry.sessionId,
+            },
+            () => {
+              const current = binding.actor.snapshot(binding.authority)?.entry;
+              if (
+                current?.sessionId !== entry.sessionId ||
+                current?.lifecycleRevision !== entry.lifecycleRevision
+              ) {
+                throw new Error("Managed media session changed. Retry the request.");
+              }
+            },
+          );
+        },
+      )) ?? null
     );
   }
-  const { candidates, ...prepared } = prepareSessionStoreTargetInventory(cfg, [agentId], {
-    ...process.env,
-    OPENCLAW_STATE_DIR: stateDir,
-  });
+  const { candidates, ...prepared } = prepareSessionStoreTargetInventory(cfg, [agentId], env);
   const inventoryRead = prepareSessionStoreTargetInventoryRead({ ...prepared, candidates });
   const assertSelectionCurrent = () => {
     params.assertCurrent();

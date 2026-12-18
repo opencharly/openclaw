@@ -1,26 +1,30 @@
 import { parseProviderModelRef } from "@openclaw/model-catalog-core/model-catalog-refs";
-import { findNormalizedProviderKey } from "@openclaw/model-catalog-core/provider-id";
+import {
+  findNormalizedProviderKey,
+  normalizeProviderId,
+} from "@openclaw/model-catalog-core/provider-id";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { toAgentEntriesRecord } from "../agents/agent-scope-config.js";
 import type { AuthProfileCredential } from "../agents/auth-profiles/types.js";
+import { isNonSecretApiKeyMarker } from "../agents/model-auth-markers.js";
+import { resolveModelRuntimePolicy } from "../agents/model-runtime-policy.js";
+import { applyMergePatch } from "../config/merge-patch.js";
 import { mergeAgentModelEntryForConfig } from "../config/model-input.js";
 import { materializeModelPolicyAllowlist } from "../config/model-policy-allowlist-migration.js";
+import { resolveMergedModelProviderEntry } from "../config/model-provider-config.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { parseSecretRef } from "../config/types.secrets.js";
 import { materializeUtilityModelSeparation } from "../config/utility-model-separation-migration.js";
 import { normalizeAgentId, normalizeAgentIdStrict } from "../routing/session-key.js";
 
 type SystemAgentModelSelectionParams = {
   config: OpenClawConfig;
-  /** Source before provider setup added its catalog or credential metadata. */
   previousConfig?: OpenClawConfig | null;
   model: string;
   modelTarget?: "utility";
-  /** Write the model onto this configured agent instead of the default route. */
   targetAgentId?: string;
   agentRuntimeId?: string;
-  /** First-run runtime metadata must not claim the pending agent roster. */
   runtimeInDefaults?: boolean;
-  /** Pin the selected model to the exact credential that passed inference. */
   authProfileId?: string;
 };
 
@@ -52,8 +56,6 @@ export async function createSystemAgentModelSelectionUpdater(
     if (targetAgentId && !roster.some((entry) => normalizeAgentId(entry.id) === targetAgentId)) {
       throw new Error(`Could not resolve configured agent "${targetAgentId}".`);
     }
-    // Explicit fleets keep utility selections on their agent; legacy default-route
-    // selections stay global until that agent authors its own override.
     const writesAgent = Boolean(
       targetAgentId ||
       (selection.modelTarget === "utility"
@@ -69,8 +71,12 @@ export async function createSystemAgentModelSelectionUpdater(
       modelConfig.upsertCanonicalModelConfigEntry(configuredVisibleModels, target);
     }
     if (selection.runtimeInDefaults) {
-      // Include the approved model in legacy restrictions before adding runtime-only metadata.
-      nextConfig = materializeModelPolicyAllowlist(nextConfig).config;
+      const policySource = structuredClone(previousConfig);
+      const previousModels = policySource?.agents?.defaults?.models;
+      if (previousModels && Object.keys(previousModels).length > 0) {
+        modelConfig.upsertCanonicalModelConfigEntry(previousModels, target);
+      }
+      nextConfig = materializeModelPolicyAllowlist(nextConfig, policySource).config;
     }
     nextConfig.agents ??= {};
     nextConfig.agents.defaults ??= {};
@@ -117,11 +123,10 @@ export async function createSystemAgentModelSelectionUpdater(
     }
     const selectedModel = selection.authProfileId ? `${key}@${selection.authProfileId}` : key;
     if (selection.modelTarget === "utility") {
-      if (writesAgent && agent) {
-        agent.utilityModel = selectedModel;
-      } else {
-        agentDefaults.utilityModel = selectedModel;
-      }
+      const owner = writesAgent && agent ? agent : agentDefaults;
+      const existing = owner.utilityModel;
+      owner.utilityModel =
+        typeof existing === "object" ? { ...existing, primary: selectedModel } : selectedModel;
     } else {
       agentScope.setAgentEffectiveModelPrimary(nextConfig, agentId, selectedModel, {
         forceAgent: Boolean(targetAgentId),
@@ -176,6 +181,64 @@ export function withCodexHomeScope(
   };
 }
 
+export function prepareSetupModelRuntime(params: {
+  config: OpenClawConfig;
+  modelRef: string;
+  agentId: string;
+  agentRuntimeId?: string;
+}): { config: OpenClawConfig; agentRuntimeId?: string } {
+  const agentRuntimeId =
+    params.agentRuntimeId ??
+    resolveModelRuntimePolicy({
+      config: params.config,
+      modelId: params.modelRef,
+      agentId: params.agentId,
+    }).policy?.id;
+  if (!params.agentRuntimeId) {
+    return { config: params.config, agentRuntimeId };
+  }
+  const agents = params.config.agents;
+  const agent = agents?.entries?.[params.agentId];
+  return {
+    agentRuntimeId,
+    config: {
+      ...params.config,
+      agents: {
+        ...agents,
+        entries: {
+          ...agents?.entries,
+          [params.agentId]: {
+            ...agent,
+            models: {
+              ...agent?.models,
+              [params.modelRef]: {
+                ...agent?.models?.[params.modelRef],
+                agentRuntime: { id: params.agentRuntimeId },
+              },
+            },
+          },
+        },
+      },
+    },
+  };
+}
+
+export function mergeSavedSetupInferenceConfig(base: OpenClawConfig, saved: unknown): unknown {
+  const savedProviders =
+    isRecord(saved) && isRecord(saved.models) ? saved.models.providers : undefined;
+  if (!isRecord(savedProviders)) {
+    return applyMergePatch(base, saved);
+  }
+  const providers = { ...base.models?.providers };
+  for (const provider of Object.keys(savedProviders)) {
+    const currentKey = findNormalizedProviderKey(providers, provider);
+    if (currentKey) {
+      delete providers[currentKey];
+    }
+  }
+  return applyMergePatch({ ...base, models: { ...base.models, providers } }, saved);
+}
+
 export function projectSetupInferenceConfig(params: {
   base: OpenClawConfig;
   prepared: OpenClawConfig;
@@ -198,12 +261,23 @@ export function projectSetupInferenceConfig(params: {
     }
   }
   const provider = parseProviderModelRef(params.modelRef)?.provider ?? "";
-  const providerKey = findNormalizedProviderKey(params.prepared.models?.providers, provider);
-  const providerConfig = providerKey ? params.prepared.models?.providers?.[providerKey] : undefined;
-  if (providerKey && providerConfig) {
+  const providerEntry = resolveMergedModelProviderEntry(params.prepared, provider);
+  if (providerEntry) {
+    const { providerKey, providerConfig } = providerEntry;
     const selectedProvider = structuredClone(providerConfig);
     if (params.profileId) {
-      delete selectedProvider.apiKey;
+      if (params.credential?.type === "api_key" || params.credential?.type === "token") {
+        if (!parseSecretRef(selectedProvider.apiKey, params.prepared.secrets?.defaults)) {
+          const key =
+            params.credential.type === "api_key" ? params.credential.key : params.credential.token;
+          selectedProvider.apiKey =
+            key && isNonSecretApiKeyMarker(key, { includeEnvVarName: false })
+              ? key.trim()
+              : params.profileId;
+        }
+      } else {
+        delete selectedProvider.apiKey;
+      }
     }
     if (
       selectedProvider.headers?.["api-key"] &&
@@ -214,7 +288,14 @@ export function projectSetupInferenceConfig(params: {
     }
     config.models = {
       ...config.models,
-      providers: { ...config.models?.providers, [providerKey]: selectedProvider },
+      providers: {
+        ...Object.fromEntries(
+          Object.entries(config.models?.providers ?? {}).filter(
+            ([key]) => normalizeProviderId(key) !== normalizeProviderId(providerKey),
+          ),
+        ),
+        [providerKey]: selectedProvider,
+      },
     };
   }
   for (const pluginId of new Set([params.pluginId, params.agentRuntimeId])) {
@@ -224,6 +305,18 @@ export function projectSetupInferenceConfig(params: {
         ...config.plugins,
         entries: { ...config.plugins?.entries, [pluginId]: structuredClone(plugin) },
       };
+    }
+  }
+  if (params.prepared.memory?.search) {
+    config.memory = {
+      ...config.memory,
+      search: structuredClone(params.prepared.memory.search),
+    };
+  }
+  for (const [id, agent] of Object.entries(config.agents?.entries ?? {})) {
+    const search = params.prepared.agents?.entries?.[id]?.memory?.search;
+    if (search) {
+      agent.memory = { ...agent.memory, search: structuredClone(search) };
     }
   }
   const modelKey = params.sourceModelRef ?? params.modelRef;

@@ -1,10 +1,8 @@
-// Matches approval requests against channel account and session bindings.
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { resolveSessionStorePathCore } from "../config/sessions/paths.js";
 import { loadSessionEntryReadOnly } from "../config/sessions/session-accessor.js";
-import { getSessionActorStorageBinding } from "../config/sessions/session-actor-storage-binding.js";
+import { captureSessionActorStorageOwner } from "../config/sessions/session-actor-storage-binding.js";
 import { readSessionEntryReadOnlyInWorker } from "../config/sessions/session-entry-read-runtime.js";
-import { captureIncognitoSessionBinding } from "../config/sessions/session-incognito-binding.js";
 import type { SessionEntry } from "../config/sessions/types.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { warnPluginSdkDeprecation } from "../plugins/sdk-deprecation.js";
@@ -27,11 +25,16 @@ export type ApprovalRequestLike = Pick<
   "id" | "request" | "createdAtMs" | "expiresAtMs"
 >;
 
-function resolveApprovalForwardTargets(params: {
+type ApprovalRequestParams = {
   cfg: OpenClawConfig;
   request: ApprovalRequestLike;
-  channel?: string | null;
-}) {
+};
+
+function resolveApprovalForwardTargets(
+  params: ApprovalRequestParams & {
+    channel?: string | null;
+  },
+) {
   const forwarding =
     resolveApprovalRequestKind(params.request) === "exec"
       ? params.cfg.approvals?.exec
@@ -54,21 +57,19 @@ function resolveApprovalForwardTargets(params: {
   );
 }
 
-function resolveApprovalForwardAccountIds(params: {
-  cfg: OpenClawConfig;
-  request: ApprovalRequestLike;
-  channel?: string | null;
-  defaultAccountId?: string | null;
-}): string[] {
+function resolveApprovalForwardAccountIds(
+  params: ApprovalRequestParams & {
+    channel?: string | null;
+    defaultAccountId?: string | null;
+  },
+): string[] {
   return resolveApprovalForwardTargets(params).flatMap((target) => {
     const accountId = normalizeOptionalAccountId(target.accountId ?? params.defaultAccountId);
     return accountId ? [accountId] : [];
   });
 }
 
-type ApprovalRequestSessionParams = {
-  cfg: OpenClawConfig;
-  request: ApprovalRequestLike;
+type ApprovalRequestSessionParams = ApprovalRequestParams & {
   sessionDelivery?: ApprovalRequestSessionDelivery | null;
 };
 
@@ -77,13 +78,19 @@ export type ApprovalRequestSessionDelivery = Pick<
   "sessionId" | "updatedAt" | "delivery"
 >;
 
-/** Classifies whether native delivery has named channel-account owners. */
-export async function classifyApprovalRequestChannelRouteAsync(params: {
-  cfg: OpenClawConfig;
-  request: ApprovalRequestLike;
-  channel: string;
-  defaultAccountId?: string | null;
-}): Promise<ApprovalRequestChannelRouteClass> {
+function approvalRequestSessionDelivery(
+  entry: ApprovalRequestSessionDelivery | null | undefined,
+): ApprovalRequestSessionDelivery | null {
+  return entry
+    ? { sessionId: entry.sessionId, updatedAt: entry.updatedAt, delivery: entry.delivery }
+    : null;
+}
+
+export async function classifyApprovalRequestChannelRouteAsync(
+  params: ApprovalRequestParams & {
+    channel: string;
+  },
+): Promise<ApprovalRequestChannelRouteClass> {
   const expectedChannel = normalizeMessageChannel(params.channel);
   if (!expectedChannel) {
     return "unbound";
@@ -97,40 +104,33 @@ export async function classifyApprovalRequestChannelRouteAsync(params: {
   return "unbound";
 }
 
-/** Compatibility reader retained only by the deprecated synchronous Plugin SDK. */
-function resolveLegacyApprovalRequestSessionDelivery(params: {
-  cfg: OpenClawConfig;
-  request: ApprovalRequestLike;
-}): Pick<SessionEntry, "sessionId" | "updatedAt" | "delivery"> | null {
+function resolveLegacyApprovalRequestSessionDelivery(
+  params: ApprovalRequestParams,
+): Pick<SessionEntry, "sessionId" | "updatedAt" | "delivery"> | null {
   const sessionKey = normalizeOptionalString(params.request.request.sessionKey);
   if (!sessionKey) {
     return null;
   }
   const parsed = parseAgentSessionKey(sessionKey);
   const agentId = parsed?.agentId ?? params.request.request.agentId ?? "main";
-  const memory = getSessionActorStorageBinding({ sessionKey, agentId });
-  if (memory) {
-    const entry = memory.actor.snapshot(memory.authority)?.entry;
-    return entry
-      ? { sessionId: entry.sessionId, updatedAt: entry.updatedAt, delivery: entry.delivery }
-      : null;
-  }
   const storePath = resolveSessionStorePathCore(params.cfg.session?.store, { agentId });
-  const binding = captureIncognitoSessionBinding({ storePath, sessionKey });
-  if (binding) {
-    binding.admissionSignal?.throwIfAborted();
-    binding.actor.assertReadable();
-    return binding.actor.sessions.readDelivery(sessionKey) ?? null;
+  const memory = captureSessionActorStorageOwner(
+    { sessionKey, agentId, storePath },
+    { assertCurrent() {}, authorize() {} },
+  );
+  if (memory) {
+    const entry =
+      memory.binding?.actor.target.sessionKey === sessionKey
+        ? memory.binding.actor.snapshot(memory.authority)?.entry
+        : memory.owner?.readSession(sessionKey, memory.authority)?.entry;
+    return approvalRequestSessionDelivery(entry);
   }
   const entry = loadSessionEntryReadOnly({
     storePath,
     sessionKey,
     clone: false,
   });
-  if (!entry) {
-    return null;
-  }
-  return { sessionId: entry.sessionId, updatedAt: entry.updatedAt, delivery: entry.delivery };
+  return approvalRequestSessionDelivery(entry);
 }
 
 function resolvePersistedApprovalRequestSessionBinding(
@@ -146,11 +146,8 @@ function resolvePersistedApprovalRequestSessionBinding(
   return channel || accountId ? { channel, accountId } : null;
 }
 
-// A missing binding can match any account; a conflicting channel cannot.
 function resolveApprovalRequestAccountBinding(
-  params: {
-    cfg: OpenClawConfig;
-    request: ApprovalRequestLike;
+  params: ApprovalRequestParams & {
     channel?: string | null;
   },
   sessionDelivery: ApprovalRequestSessionDelivery | null,
@@ -177,11 +174,8 @@ function resolveApprovalRequestAccountBinding(
   return { accountId: sessionBinding?.accountId ?? null };
 }
 
-/** Resolves the account id an approval request belongs to for an optional channel filter. */
 function resolveApprovalRequestAccountIdFromDelivery(
-  params: {
-    cfg: OpenClawConfig;
-    request: ApprovalRequestLike;
+  params: ApprovalRequestParams & {
     channel?: string | null;
   },
   sessionDelivery: ApprovalRequestSessionDelivery | null,
@@ -189,11 +183,8 @@ function resolveApprovalRequestAccountIdFromDelivery(
   return resolveApprovalRequestAccountBinding(params, sessionDelivery)?.accountId ?? null;
 }
 
-/** Resolves an approval request account only when the request can be routed to a channel. */
 function resolveApprovalRequestChannelAccountIdFromDelivery(
-  params: {
-    cfg: OpenClawConfig;
-    request: ApprovalRequestLike;
+  params: ApprovalRequestParams & {
     channel: string;
   },
   sessionDelivery: ApprovalRequestSessionDelivery | null,
@@ -207,17 +198,12 @@ function resolveApprovalRequestChannelAccountIdFromDelivery(
     return resolveApprovalRequestAccountIdFromDelivery(params, sessionDelivery);
   }
 
-  // A conflicting turn-source channel is authoritative for live routing; only
-  // fall back to the persisted session when that stored binding names this channel.
   const sessionBinding = resolvePersistedApprovalRequestSessionBinding(sessionDelivery);
   return sessionBinding?.channel === expectedChannel ? (sessionBinding.accountId ?? null) : null;
 }
 
-/** Checks whether a channel/account pair is eligible to handle an approval request. */
 export function doesApprovalRequestMatchChannelAccountFromDelivery(
-  params: {
-    cfg: OpenClawConfig;
-    request: ApprovalRequestLike;
+  params: ApprovalRequestParams & {
     channel: string;
     accountId?: string | null;
   },
@@ -236,11 +222,8 @@ export function doesApprovalRequestMatchChannelAccountFromDelivery(
   return !expectedAccountId || !binding.accountId || expectedAccountId === binding.accountId;
 }
 
-/** Selects the one channel account that owns a native approval request. */
 export function doesApprovalRequestSelectChannelAccountFromDelivery(
-  params: {
-    cfg: OpenClawConfig;
-    request: ApprovalRequestLike;
+  params: ApprovalRequestParams & {
     channel: string;
     accountId?: string | null;
     defaultAccountId: string;
@@ -278,7 +261,6 @@ export function doesApprovalRequestSelectChannelAccountFromDelivery(
   return eligibleAccountIds.length === 1 && eligibleAccountIds[0] === accountId;
 }
 
-/** Reads one current routing snapshot through the session owner; supplied facts are reused. */
 export async function resolveApprovalRequestSessionDeliveryAsync(
   params: ApprovalRequestSessionParams,
 ): Promise<ApprovalRequestSessionDelivery | null> {
@@ -291,23 +273,26 @@ export async function resolveApprovalRequestSessionDeliveryAsync(
   }
   const agentId =
     parseAgentSessionKey(sessionKey)?.agentId ?? params.request.request.agentId ?? "main";
-  const memory = getSessionActorStorageBinding({ sessionKey, agentId });
+  const storePath = resolveSessionStorePathCore(params.cfg.session?.store, { agentId });
+  const memory = captureSessionActorStorageOwner(
+    { sessionKey, agentId, storePath },
+    { assertCurrent() {}, authorize() {} },
+  );
   if (memory) {
-    const entry = memory.actor.snapshot(memory.authority)?.entry;
-    return entry
-      ? { sessionId: entry.sessionId, updatedAt: entry.updatedAt, delivery: entry.delivery }
-      : null;
+    const entry =
+      memory.binding?.actor.target.sessionKey === sessionKey
+        ? memory.binding.actor.snapshot(memory.authority)?.entry
+        : memory.owner?.readSession(sessionKey, memory.authority)?.entry;
+    return approvalRequestSessionDelivery(entry);
   }
   const entry = await readSessionEntryReadOnlyInWorker({
     agentId,
-    storePath: resolveSessionStorePathCore(params.cfg.session?.store, { agentId }),
+    storePath,
     sessionKey,
     projection: "list",
     hydrateSkillPromptRefs: false,
   });
-  return entry
-    ? { sessionId: entry.sessionId, updatedAt: entry.updatedAt, delivery: entry.delivery }
-    : null;
+  return approvalRequestSessionDelivery(entry);
 }
 
 function warnLegacyApprovalRouting(name: string): void {
@@ -318,7 +303,7 @@ function warnLegacyApprovalRouting(name: string): void {
   });
 }
 
-/** @deprecated Use resolveApprovalRequestAccountIdAsync; removed in a later release after stable deprecation. */
+/** @deprecated Use resolveApprovalRequestAccountIdAsync; final compatibility day: 2026-12-31. Removal in the first January 2027 stable release. */
 export function resolveApprovalRequestAccountId(
   params: Parameters<typeof resolveApprovalRequestAccountIdFromDelivery>[0],
 ): ReturnType<typeof resolveApprovalRequestAccountIdFromDelivery> {
@@ -341,7 +326,7 @@ export async function resolveApprovalRequestAccountIdAsync(
   );
 }
 
-/** @deprecated Use resolveApprovalRequestChannelAccountIdAsync; removed in a later release after stable deprecation. */
+/** @deprecated Use resolveApprovalRequestChannelAccountIdAsync; final compatibility day: 2026-12-31. Removal in the first January 2027 stable release. */
 export function resolveApprovalRequestChannelAccountId(
   params: Parameters<typeof resolveApprovalRequestChannelAccountIdFromDelivery>[0],
 ): ReturnType<typeof resolveApprovalRequestChannelAccountIdFromDelivery> {
@@ -366,7 +351,7 @@ export async function resolveApprovalRequestChannelAccountIdAsync(
   );
 }
 
-/** @deprecated Use doesApprovalRequestMatchChannelAccountAsync; removed in a later release after stable deprecation. */
+/** @deprecated Use doesApprovalRequestMatchChannelAccountAsync; final compatibility day: 2026-12-31. Removal in the first January 2027 stable release. */
 export function doesApprovalRequestMatchChannelAccount(
   params: Parameters<typeof doesApprovalRequestMatchChannelAccountFromDelivery>[0],
 ): ReturnType<typeof doesApprovalRequestMatchChannelAccountFromDelivery> {
@@ -389,7 +374,7 @@ export async function doesApprovalRequestMatchChannelAccountAsync(
   );
 }
 
-/** @deprecated Use doesApprovalRequestSelectChannelAccountAsync; removed in a later release after stable deprecation. */
+/** @deprecated Use doesApprovalRequestSelectChannelAccountAsync; final compatibility day: 2026-12-31. Removal in the first January 2027 stable release. */
 export function doesApprovalRequestSelectChannelAccount(
   params: Parameters<typeof doesApprovalRequestSelectChannelAccountFromDelivery>[0],
 ): ReturnType<typeof doesApprovalRequestSelectChannelAccountFromDelivery> {

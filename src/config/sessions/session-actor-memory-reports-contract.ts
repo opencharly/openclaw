@@ -7,6 +7,7 @@ import type {
   ApplyTranscriptCommitResult,
   CommittedAgentMessage,
   TranscriptCommitInput,
+  WorkerTranscriptCustody,
 } from "../../gateway/worker-environments/transcript-commit.types.js";
 import type {
   SessionTranscriptContextVersion,
@@ -18,6 +19,15 @@ import type {
   TranscriptReportWorkerOperations,
 } from "./session-accessor.sqlite-transcript-reports.types.js";
 import type {
+  SessionTranscriptManualTrimResult,
+  SessionTranscriptWriteLockAccessorContext,
+} from "./session-accessor.types.js";
+import type { SessionPendingInputWorkerReceipt } from "./session-pending-input.types.js";
+import type { SessionSourcePredicate } from "./session-source-authority.js";
+import type {
+  SessionMessageRewriteSelection,
+  SessionMessageRewriteSnapshot,
+  SessionMessageRewriteCommitted,
   SessionTranscriptCorrectionCommitted,
   SessionTranscriptCorrectionInput,
 } from "./session-transcript-mutation.types.js";
@@ -31,15 +41,15 @@ export type SessionActorMemoryWorkerTranscriptLedger = {
 type Target = { scope: SessionTranscriptWriteScope & { sessionId: string } };
 export type SessionActorMemoryReportsReads = {
   "session.transcript.messageFacts": {
-    input: Target & { idempotencyKeys: readonly string[]; sourceRunId?: string };
+    input: Target & Parameters<SessionTranscriptWriteLockAccessorContext["readMessageFacts"]>[0];
     output: {
       version: SessionTranscriptContextVersion;
-      facts: Awaited<
-        ReturnType<
-          import("./session-accessor.types.js").SessionTranscriptWriteLockAccessorContext["readMessageFacts"]
-        >
-      >;
+      facts: Awaited<ReturnType<SessionTranscriptWriteLockAccessorContext["readMessageFacts"]>>;
     };
+  };
+  "session.rewrite.prepare": {
+    input: Target & Pick<SessionMessageRewriteSelection, "target" | "expectedEntry">;
+    output: SessionMessageRewriteSnapshot | null;
   };
   "session.report.prepare": {
     input: Target & { selection: TranscriptReportWorkerOperations["prepare"]["input"] };
@@ -49,7 +59,7 @@ export type SessionActorMemoryReportsReads = {
     >;
   };
   "session.correction.prepare": {
-    input: Target & { afterSeq?: number };
+    input: Target & { afterSeq?: number; messageIdempotencyKey?: string };
     output: {
       rows: Array<{ seq: number; eventJson: string }>;
       version: SessionTranscriptContextVersion;
@@ -62,12 +72,28 @@ export type SessionActorMemoryReportsWrites = {
     output: TranscriptReportWorkerOperations[Key]["output"];
   };
 } & {
+  "session.event.append": {
+    input: Target & { eventJson: string };
+    output: boolean;
+  };
   "session.report.append": {
     input: Target & {
       version: SessionTranscriptContextVersion;
       report: TranscriptReportWorkerOperations["append"]["input"];
     };
     output: TranscriptReportWorkerOperations["append"]["output"];
+  };
+  "session.rewrite.commit": {
+    input: SessionActorMemoryReportsReads["session.rewrite.prepare"]["input"] & {
+      expected: SessionMessageRewriteSnapshot;
+      message: unknown;
+      returnUnchanged?: boolean;
+    };
+    output: SessionMessageRewriteCommitted;
+  };
+  "session.transcript.manualCompact": {
+    input: Target & { maxLines: number; nowMs?: number; sources?: SessionSourcePredicate[] };
+    output: SessionTranscriptManualTrimResult;
   };
   "session.correction.commit": {
     input: Target & Omit<SessionTranscriptCorrectionInput, "scope" | "fence">;
@@ -78,11 +104,14 @@ export type SessionActorMemoryReportsWrites = {
       receipt: WorkerTranscriptCommitInput;
       batch: Omit<TranscriptCommitInput, "scope">;
       preparedMessages: readonly CommittedAgentMessage[];
+      /** Pending inputs these rows consume in the same mutation, by idempotency key. */
+      custody?: readonly WorkerTranscriptCustody[];
     };
     output: {
       result: ApplyTranscriptCommitResult;
       outcome: WorkerTranscriptCommitOutcome;
       replayed: boolean;
+      custody?: { idempotencyKey: string; receipt: SessionPendingInputWorkerReceipt }[];
     };
   };
 };

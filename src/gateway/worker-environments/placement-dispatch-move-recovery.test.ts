@@ -2,19 +2,23 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { validateSessionsMoveParams } from "../../../packages/gateway-protocol/src/index.js";
+import { createEnteredGate } from "../../agents/entered-gate.test-support.js";
 import { clearRuntimeConfigSnapshot, setRuntimeConfigSnapshot } from "../../config/io.js";
 import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
 import { replaceSessionEntry } from "../../config/sessions/session-accessor.js";
 import { runSqliteImmediateTransactionSync } from "../../infra/sqlite-transaction.js";
 import * as operationAdmission from "../../infra/sqlite-worker-operation-admission.js";
 import { sqliteWorkerOwnerProbe as probe } from "../../infra/sqlite-worker-owner-probe.test-support.js";
-import { createDeferredCore } from "../../shared/deferred.js";
+import { runCommandWithTimeout } from "../../process/exec.js";
 import { observeMainThreadSql } from "../../test-utils/main-thread-sql-spies.test-support.js";
 import { createGatewayWorkerPlacementReclaimBarriers } from "../server-worker-placement-reclaim.js";
+import { sessionRuntime } from "../server-worker-placement-reclaim.test-support.js";
 import { REQUEST, seedActivePlacement } from "./placement-dispatch-test-fixtures.js";
 import { createHarness } from "./placement-dispatch-test-harness.js";
 import type { createWorkerPlacementDispatchService } from "./placement-dispatch.js";
-import { placementTurnOwner } from "./placement-record.js";
+import { makeClaimInput } from "./placement-lifecycle.test-support.js";
+import { projectWorkerPlacementMove } from "./placement-projector.js";
 import { createWorkerSessionPlacementStore } from "./placement-store.js";
 import * as support from "./service.test-support.js";
 import { workerWorkspaceResultRef } from "./workspace-result-staging.js";
@@ -23,6 +27,70 @@ describe("worker Gateway move recovery", () => {
   support.setupWorkerEnvironmentServiceSuite();
   beforeEach(() => setRuntimeConfigSnapshot({}));
   afterEach(clearRuntimeConfigSnapshot);
+
+  it("retries a failed Move from fresh projected facts without weakening source or caller authority", async () => {
+    vi.stubEnv("GIT_CONFIG_COUNT", "0");
+    const root = support.testState.root;
+    const database = support.testState.stateDb;
+    const placementStore = createWorkerSessionPlacementStore({ database });
+    const workspacePath = path.join(root, "retry-move-workspace");
+    const initialized = await runCommandWithTimeout(["git", "init", "--quiet", workspacePath], {
+      timeoutMs: 10_000,
+    });
+    expect(initialized.code, initialized.stderr).toBe(0);
+    const harness = await createHarness(database, placementStore, {
+      workspacePath,
+      reconcileFailureCount: 1,
+    });
+    const active = await harness.service.dispatch(REQUEST);
+    await expect(
+      harness.service.move({
+        ...REQUEST,
+        source: {
+          generation: active.generation,
+          environmentId: active.environmentId,
+          ownerEpoch: active.activeOwnerEpoch,
+        },
+        target: { kind: "gateway" },
+      }),
+    ).rejects.toThrow("workspace conflict");
+    const draining = await placementStore.getAsync(REQUEST.sessionId);
+    const intent = await placementStore.getPlacementMoveAsync(REQUEST.sessionId);
+    if (draining?.state !== "draining" || !intent) {
+      throw new Error("Expected a retained failed Move");
+    }
+    const { retry } = projectWorkerPlacementMove(intent);
+    expect(retry).toBeDefined();
+    if (!retry) {
+      throw new Error("Failed Move did not project its retry request");
+    }
+    expect(validateSessionsMoveParams({ key: REQUEST.sessionKey, ...retry })).toBe(true);
+    expect(retry.expected.generation).toBe(draining.generation - 1);
+    const request = {
+      sessionId: REQUEST.sessionId,
+      sessionKey: REQUEST.sessionKey,
+      agentId: REQUEST.agentId,
+      source: retry.expected,
+      target: retry.target,
+      ...(retry.abandonSource ? { abandonSource: retry.abandonSource } : {}),
+    };
+    await expect(
+      harness.service.move({
+        ...request,
+        source: { ...request.source, generation: draining.generation },
+      }),
+    ).rejects.toThrow("conflicting placement move");
+    await expect(
+      harness.service.move(request, undefined, () => {
+        throw new Error("retry requester revoked");
+      }),
+    ).rejects.toThrow("retry requester revoked");
+    expect(harness.environments.destroy).not.toHaveBeenCalled();
+    expect(await placementStore.getAsync(REQUEST.sessionId)).toEqual(draining);
+    await expect(harness.service.move(request)).resolves.toMatchObject({ state: "local" });
+    expect(harness.environments.destroy).toHaveBeenCalledOnce();
+    expect(await placementStore.getPlacementMoveAsync(REQUEST.sessionId)).toBeUndefined();
+  });
 
   async function abandonmentFixture() {
     const placements = createWorkerSessionPlacementStore({ database: support.testState.stateDb });
@@ -145,12 +213,9 @@ describe("worker Gateway move recovery", () => {
       if (begun.placement.state !== "draining") {
         throw new Error("Move source did not enter draining state");
       }
-      const claim = await placements.claimReclaimWorkspaceResult({
-        ...REQUEST,
-        claimId: "reclaim-gateway-recovery",
-        runId: "reclaim-gateway-recovery",
-        owner: placementTurnOwner(begun.placement),
-      });
+      const claim = await placements.claimReclaimWorkspaceResult(
+        makeClaimInput(begun.placement, "reclaim-gateway-recovery"),
+      );
       const restartedStore = createWorkerSessionPlacementStore({
         database: support.testState.stateDb,
       });
@@ -183,14 +248,13 @@ describe("worker Gateway move recovery", () => {
           await fs.writeFile(recoveredFile, "accepted repository result\n");
           return;
         }
-        // A concurrent durable owner replaces the claim without consuming its result.
         support.testState.stateDb.db
           .prepare(
             "UPDATE worker_session_placements SET turn_claim_id = ?, turn_claim_run_id = ? WHERE session_id = ? AND turn_claim_id = ?",
           )
           .run("replacement-claim", "replacement-run", active.sessionId, claim.claimId);
         await expect(restartedStore.prepareWorkspaceResultClaim(claim)).rejects.toThrow(
-          "workspace result authority changed",
+          "workspace result changed",
         );
         expect(restartedStore.validateWorkspaceResultClaim(claim)).toBe(false);
       });
@@ -214,7 +278,7 @@ describe("worker Gateway move recovery", () => {
       expect(restarted.environments.stopTunnel).not.toHaveBeenCalled();
       expect(restarted.environments.get(active.environmentId)?.state).toBe("attached");
       expect(await restartedStore.listPendingWorkspaceResultsAsync()).toEqual(acceptedPending);
-      expect(restartedStore.get(active.sessionId)).toMatchObject({
+      expect((await restartedStore.getWithMoveAsync(active.sessionId)).placement).toMatchObject({
         state: "draining",
         turnClaim:
           mode === "claim-replaced"
@@ -243,12 +307,7 @@ describe("worker Gateway move recovery", () => {
       }
       let claim =
         kind === "ordinary"
-          ? await placements.claimTurn({
-              ...REQUEST,
-              claimId: "ordinary-policy-stop",
-              runId: "ordinary-policy-stop",
-              owner: placementTurnOwner(active),
-            })
+          ? await placements.claimTurn(makeClaimInput(active, "ordinary-policy-stop"))
           : undefined;
       await placements.beginPlacementMove({
         sessionId: active.sessionId,
@@ -262,12 +321,9 @@ describe("worker Gateway move recovery", () => {
       if (claim) {
         await placements.markWorkspaceResultPending(claim);
       } else {
-        claim = await placements.claimReclaimWorkspaceResult({
-          ...REQUEST,
-          claimId: "reclaim-policy-stop",
-          runId: "reclaim-policy-stop",
-          owner: placementTurnOwner(active),
-        });
+        claim = await placements.claimReclaimWorkspaceResult(
+          makeClaimInput(active, "reclaim-policy-stop"),
+        );
       }
       if (source === "destroyed-missing-ref") {
         await placements.recordStagedWorkspaceResult(
@@ -277,7 +333,6 @@ describe("worker Gateway move recovery", () => {
       }
       await placements.acceptWorkspaceResult(claim);
       await placements.handoffWorkspaceResultRecovery(claim);
-      const pending = await placements.listPendingWorkspaceResultsAsync();
       const entry = { sessionId: active.sessionId, updatedAt: 1 };
       const target = {
         storePath: resolveSessionStorePathCore(undefined, { agentId: active.agentId }),
@@ -292,11 +347,7 @@ describe("worker Gateway move recovery", () => {
       );
       const barriers = createGatewayWorkerPlacementReclaimBarriers({
         placements,
-        loadSessionRuntime: async () => ({
-          managedWorktrees: { findLiveByOwner: async () => undefined },
-          resolveGatewaySessionStoreTargetInWorker: async () => target,
-          resolveCanonicalSessionEntryFromStoreKeys: () => entry,
-        }),
+        loadSessionRuntime: async () => sessionRuntime(target.storePath),
         cancelSessionWork: async ({ assertCurrent }) => assertCurrent(),
         revokeSessionAuthority: vi.fn(),
       });
@@ -310,16 +361,6 @@ describe("worker Gateway move recovery", () => {
         stopping.markEnvironmentDestroyed();
       }
       setRuntimeConfigSnapshot({ cloudWorkers: { requiredProfile: "development" } });
-      // Wake the real recovery owner at the real claim-wait boundary, without timers.
-      const waitForRelease = placements.waitForTurnClaimRelease;
-      vi.spyOn(placements, "waitForTurnClaimRelease").mockImplementation(
-        async (sessionId, options) => {
-          expect(await placements.listPendingWorkspaceResultsAsync()).toEqual(pending);
-          await stopping.service.reconcileActive(active.environmentId);
-          expect(placements.get(active.sessionId)?.turnClaim).toBeNull();
-          await waitForRelease(sessionId, options);
-        },
-      );
 
       await expect(stopping.service.reclaim(REQUEST)).resolves.toMatchObject({
         state: "reclaimed",
@@ -381,8 +422,7 @@ describe("worker Gateway move recovery", () => {
       const restartedStore = createWorkerSessionPlacementStore({
         database: support.testState.stateDb,
       });
-      const entered = createDeferredCore();
-      const release = createDeferredCore();
+      const gate = createEnteredGate();
       const checkout = path.join(support.testState.root, "recovered-checkout");
       const file = path.join(checkout, "result.txt");
       let restoreAdmission: (() => void) | undefined;
@@ -397,8 +437,7 @@ describe("worker Gateway move recovery", () => {
           agentId: active.agentId,
         });
         assertCurrent();
-        entered.resolve();
-        await release.promise;
+        await gate.hold();
         assertCurrent();
         await fs.mkdir(checkout);
         await fs.writeFile(file, "accepted repository result\n");
@@ -423,7 +462,7 @@ describe("worker Gateway move recovery", () => {
       }
       const recovering = restarted.service.reconcile();
       try {
-        await Promise.race([entered.promise, recovering]);
+        await Promise.race([gate.entered, recovering]);
         expect(prepareGatewayMove).toHaveBeenCalledTimes(owner === "policy-required" ? 0 : 1);
         expect(restartedStore.get(active.sessionId)).toEqual(reconciling);
         expect(restarted.log).not.toContain("placement:local");
@@ -432,7 +471,7 @@ describe("worker Gateway move recovery", () => {
           setRuntimeConfigSnapshot({ cloudWorkers: { requiredProfile: "development" } });
         }
       } finally {
-        release.resolve();
+        gate.release();
         try {
           await recovering;
         } finally {
@@ -531,7 +570,6 @@ describe("worker Gateway move recovery", () => {
           operationId: begun.intent.operationId,
           lastError: expect.stringContaining("required worker profile policy"),
         });
-        // Stop cleans the remote source without resuming the forbidden move target.
         await expect(restarted.service.reclaim(REQUEST)).resolves.toMatchObject({
           state: "reclaimed",
         });

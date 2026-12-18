@@ -20,11 +20,7 @@ import { createSubsystemLogger } from "openclaw/plugin-sdk/runtime-env";
 import { formatErrorMessage } from "openclaw/plugin-sdk/ssrf-runtime";
 import { sliceUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
 import type { DiscordVoiceIngressContext } from "./ingress.js";
-import {
-  formatVoiceLogPreview,
-  formatRealtimeInfoLog,
-  shouldLogRealtimeVerboseEvent,
-} from "./log-preview.js";
+import { formatRealtimeInfoLog } from "./log-preview.js";
 import { DiscordRealtimeConsults, type AgentProxyConsultState } from "./realtime-consults.js";
 import { DiscordRealtimePlayback } from "./realtime-playback.js";
 import type { DiscordRealtimePlayer } from "./realtime-player.js";
@@ -34,14 +30,12 @@ import {
 } from "./realtime-recording.js";
 import { resolveDiscordRealtimeSpeakerConfig } from "./realtime-speaker-config.js";
 import { DiscordRealtimeTurns } from "./realtime-turns.js";
-import {
-  logVoiceVerbose,
-  type DiscordVoiceMode,
-  type VoiceRealtimeAgentTurnParams,
-  type VoiceRealtimeSession,
-  type VoiceRealtimeSpeakerContext,
-  type VoiceRealtimeSpeakerTurn,
-  type VoiceSessionEntry,
+import type {
+  DiscordVoiceMode,
+  VoiceRealtimeAgentTurnParams,
+  VoiceRealtimeSpeakerContext,
+  VoiceRealtimeSpeakerTurn,
+  VoiceSessionEntry,
 } from "./session.js";
 
 const logger = createSubsystemLogger("discord/voice");
@@ -63,7 +57,7 @@ export type DiscordRealtimeSessionParams = {
   resolveSpeakerContext: (userId: string) => Promise<DiscordVoiceIngressContext | null>;
 };
 
-export class DiscordRealtimeSpeakerSession implements VoiceRealtimeSession {
+export class DiscordRealtimeSpeakerSession {
   private bridge: RealtimeVoiceBridgeSession | null = null;
   private readonly harness: RealtimeVoiceSessionHarness<AgentProxyConsultState>;
   private readonly playback: DiscordRealtimePlayback<AgentProxyConsultState>;
@@ -92,6 +86,7 @@ export class DiscordRealtimeSpeakerSession implements VoiceRealtimeSession {
   private closeCompletion: Promise<void> | undefined;
   private activeOperations = 0;
   private outputEnabled = true;
+  private interruptResponseOnInputAudio = false;
   private selection: RealtimeVoiceSelectionInfo | undefined;
   private readonly inputIdleListeners = new Set<() => void>();
   private lastActivityAt = Date.now();
@@ -109,11 +104,9 @@ export class DiscordRealtimeSpeakerSession implements VoiceRealtimeSession {
     },
   ) {
     this.outputEnabled = !params.standby;
-    const recordingEpoch = this.providerContinuityEpoch;
     this.recording = new DiscordRealtimeRecording({
       entry: this.params.entry,
-      isCurrent: () =>
-        this.lifecycle.status !== "stopped" && this.providerContinuityEpoch === recordingEpoch,
+      isCurrent: () => this.lifecycle.status !== "stopped",
       warn: (message) => logger.warn(message),
     });
     this.harness = createRealtimeVoiceSessionHarness<AgentProxyConsultState>({
@@ -187,7 +180,6 @@ export class DiscordRealtimeSpeakerSession implements VoiceRealtimeSession {
       consultToolsAllow: () => this.policy.consultToolsAllow,
       debounceMs: () => this.realtimeConfig?.debounceMs,
       isAgentProxy: () => this.params.mode === "agent-proxy" && !this.policy.handlesAgentConsult,
-      isWakeNameRequired: () => this.isWakeNameRequired(),
       playback: this.playback,
       runAgentTurn: (turn) => this.trackOperation(() => this.params.runAgentTurn(turn)),
       turns: this.turns,
@@ -222,12 +214,13 @@ export class DiscordRealtimeSpeakerSession implements VoiceRealtimeSession {
     this.selection = selection;
     const capabilities = resolved.capabilities;
     this.policy = sessionPolicy;
+    this.interruptResponseOnInputAudio = interruptResponseOnInputAudio;
     const { toolPolicy, consultPolicy, autoRespondToAudio } = sessionPolicy;
     const usesRealtimeAgentHandoff = this.params.mode === "bidi" || toolPolicy !== "none";
     const onReady = () => {
       this.markProviderGenerationObserved();
       if (this.markLifecycleReady()) {
-        this.playback.drainQueuedExactSpeechMessages("provider-ready");
+        this.playback.drainQueuedExactSpeechMessages();
       }
     };
     this.bridge = this.harness.createBridge({
@@ -264,8 +257,6 @@ export class DiscordRealtimeSpeakerSession implements VoiceRealtimeSession {
           if (acknowledge) {
             this.playback.sendOutputMark(acknowledge);
           } else {
-            // Installed providers with unscoped marks retain immediate acknowledgments;
-            // delaying them could acknowledge a replacement provider connection.
             this.bridge?.acknowledgeMark(markName);
           }
         },
@@ -286,11 +277,6 @@ export class DiscordRealtimeSpeakerSession implements VoiceRealtimeSession {
           return;
         }
         this.markProviderGenerationObserved();
-        if (isFinal && text.trim()) {
-          logger.info(
-            `discord voice: realtime ${role} transcript (${text.length} chars): ${formatVoiceLogPreview(text)}`,
-          );
-        }
         if (isFinal && role === "assistant") {
           this.playback.suppressDuplicateControlSpeech(text);
         }
@@ -304,8 +290,6 @@ export class DiscordRealtimeSpeakerSession implements VoiceRealtimeSession {
         if (text.trim()) {
           this.recording.transcript(text.trim());
         }
-        // Provider-owned delegation consumes its own transcript; a final snapshot is not
-        // another agent request or a host-controlled speech turn.
         if (this.policy.handlesAgentConsult) {
           return;
         }
@@ -326,7 +310,6 @@ export class DiscordRealtimeSpeakerSession implements VoiceRealtimeSession {
           return;
         }
         this.handleBridgeEvent(event);
-        // Some providers report recovered readiness without repeating onReady.
         if (event.direction === "client" && event.type === "session.reconnect.ready") {
           onReady();
         }
@@ -347,7 +330,6 @@ export class DiscordRealtimeSpeakerSession implements VoiceRealtimeSession {
       },
       onError: (error) => this.logRealtimeError(formatErrorMessage(error)),
       onClose: (reason) => {
-        // Reconnects stay provider-owned. A close is terminal unless local teardown started it.
         if (!this.isStopped()) {
           this.lifecycle.status = "stopped";
           this.params.onTerminalError(
@@ -356,7 +338,6 @@ export class DiscordRealtimeSpeakerSession implements VoiceRealtimeSession {
         }
       },
     });
-    // createBridge may close synchronously, before its returned bridge can be disposed.
     if (this.isStopped()) {
       await this.close();
       return;
@@ -372,7 +353,7 @@ export class DiscordRealtimeSpeakerSession implements VoiceRealtimeSession {
       return;
     }
     this.markProviderGenerationObserved();
-    this.playback.drainQueuedExactSpeechMessages("provider-connected");
+    this.playback.drainQueuedExactSpeechMessages();
     logger.info(
       `discord voice: realtime bridge ready mode=${this.params.mode} provider=${resolved.provider.id} model=${resolvedModel ?? "default"} voice=${resolvedVoice ?? "default"}`,
     );
@@ -382,7 +363,6 @@ export class DiscordRealtimeSpeakerSession implements VoiceRealtimeSession {
     if (this.lifecycle.status === "closing" || (!this.bridge && !this.inputOpen)) {
       return this.closeCompletion;
     }
-    // Closing admits only final transcripts; provider completion owns their recording frontier.
     this.lifecycle.status = "closing";
     this.drain();
     this.flushSuppressedRealtimeErrors();
@@ -460,7 +440,6 @@ export class DiscordRealtimeSpeakerSession implements VoiceRealtimeSession {
         try {
           if (reason === "incomplete-input") {
             recordingInput?.exclude();
-            // Retire this provider connection before a late transcript can dispatch partial speech.
             this.params.onTerminalError(new Error("Discord realtime received incomplete speech."));
           } else {
             turn.close();
@@ -495,8 +474,6 @@ export class DiscordRealtimeSpeakerSession implements VoiceRealtimeSession {
     if (!idle) {
       return undefined;
     }
-    // Providers need not emit a transcript for noise. Expire idle input explicitly;
-    // retiring the connection fences any delayed final instead of reassigning its owner.
     return this.turns.hasPendingSpeakerAudioContext() ? "input-timeout" : "idle";
   }
 
@@ -541,15 +518,12 @@ export class DiscordRealtimeSpeakerSession implements VoiceRealtimeSession {
   }
 
   activateOutput(): void {
-    this.readVoiceSelection();
     this.outputEnabled = true;
     this.playback.activateOutputAudioPort();
   }
 
   private attachOutputAudioPort(): void {
     const provider = this.bridge?.bridge;
-    // Wake-name/response admission still owns those sinks on main. Standby
-    // voice replacements cannot acquire physical output until activated.
     if (
       this.policy.wakeNamePolicy === "never" &&
       provider?.outputAudioMode === "continuous" &&
@@ -594,7 +568,11 @@ export class DiscordRealtimeSpeakerSession implements VoiceRealtimeSession {
   }
 
   canReceiveDuringPlayback(): boolean {
-    return this.bridge?.bridge.outputAudioMode === "continuous" || this.playback.isBargeInEnabled();
+    return (
+      this.bridge?.bridge.outputAudioMode === "continuous" ||
+      this.interruptResponseOnInputAudio ||
+      this.playback.isBargeInEnabled()
+    );
   }
 
   private get realtimeConfig(): DiscordRealtimeVoiceConfig {
@@ -633,7 +611,6 @@ export class DiscordRealtimeSpeakerSession implements VoiceRealtimeSession {
     ) {
       this.markProviderGenerationObserved();
     }
-    const detail = event.detail ? ` ${event.detail}` : "";
     if (event.direction === "client" && event.type === "session.continuity.reset") {
       this.resetProviderContinuity(event.type);
     }
@@ -642,9 +619,6 @@ export class DiscordRealtimeSpeakerSession implements VoiceRealtimeSession {
     }
     if (event.direction === "server" && event.type === "input_audio_buffer.speech_started") {
       this.turns.resetPartialWakeNameTracking();
-    }
-    if (shouldLogRealtimeVerboseEvent(event)) {
-      logVoiceVerbose(`realtime ${event.direction}:${event.type}${detail}`);
     }
     const info = formatRealtimeInfoLog(event);
     if (info) {
@@ -666,8 +640,6 @@ export class DiscordRealtimeSpeakerSession implements VoiceRealtimeSession {
       this.lifecycle.status = "starting";
     }
     this.providerContinuityEpoch += 1;
-    // Provider queues may replay earlier input without new Discord send callbacks.
-    // Only a fresh speaker connection can establish recording receipts again.
     this.recording.close();
     this.consults.resetProviderContinuity();
     this.turns.resetProviderContinuity();

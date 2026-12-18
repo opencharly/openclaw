@@ -1,8 +1,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  attachInternalToolExecutionPreparer,
+  getInternalToolExecutionPreparer,
+  type InternalToolExecutionPreparer,
+} from "../../../packages/agent-core/src/internal-hooks.js";
 import { createDeferred } from "../../../test/helpers/promise.js";
 import {
   clearRuntimeConfigSnapshot,
@@ -10,23 +14,35 @@ import {
 } from "../../config/runtime-snapshot.js";
 import { resetAgentRunRegistryForTest } from "../../infra/agent-run-registry.js";
 import { setPluginToolMeta } from "../../plugins/tool-metadata.js";
-import {
-  createOperationalRunInstanceRef,
-  prepareAgentRunAdmission,
-  type PreparedAgentRunAdmission,
-} from "../admitted-run-context.js";
 import { runBeforeToolCallHook } from "../agent-tools.before-tool-call.js";
 import { markCodeModeControlTool } from "../code-mode-control-tools.js";
-import {
-  attachInternalToolExecutionPreparer,
-  getInternalToolExecutionPreparer,
-  type InternalToolExecutionPreparer,
-} from "../runtime/internal-hooks.js";
 import { createSandboxTestContext } from "../sandbox/test-fixtures.js";
 import { createHostSandboxFsBridge } from "../test-helpers/host-sandbox-fs-bridge.js";
-import type { AnyAgentTool } from "../tools/common.js";
 import { runWithAgentWorkspaceReadiness } from "../workspace-readiness.js";
 import { createAgentHarnessHostCapabilities } from "./host-capability.js";
+import {
+  admissionFixture,
+  bindTool,
+  testTool,
+  workspaceDefaults,
+} from "./host-capability.shard.test-support.js";
+
+function pendingWorkspace(sessionKey: string, assertCurrent = () => {}) {
+  const ready = createDeferred();
+  const waiting = createDeferred();
+  return {
+    ready,
+    waiting,
+    scope: {
+      sessionKey,
+      assertCurrent,
+      waitUntilReady: () => {
+        waiting.resolve();
+        return ready.promise;
+      },
+    },
+  };
+}
 
 vi.mock("../agent-tools.before-tool-call.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../agent-tools.before-tool-call.js")>()),
@@ -34,79 +50,20 @@ vi.mock("../agent-tools.before-tool-call.js", async (importOriginal) => ({
   runBeforeToolCallHook: vi.fn(async ({ params }) => ({ blocked: false, params })),
 }));
 const mockRunBefore = vi.mocked(runBeforeToolCallHook);
+const openLoopback = vi.hoisted(() => vi.fn(async () => ({})));
+// mock-isolation: the real module starts the Gateway MCP loopback server.
+vi.mock("./host-tool-loopback.js", () => ({ openHarnessToolLoopback: openLoopback }));
 
-type HostAttempt = Parameters<typeof createAgentHarnessHostCapabilities>[0]["attempt"];
-
-const admissions: PreparedAgentRunAdmission[] = [];
-
-async function admittedAttempt(
-  runId = "run-1",
-  overrides: Omit<Partial<HostAttempt>, "admittedRunContext" | "runId"> = {},
-): Promise<{ attempt: HostAttempt; admission: PreparedAgentRunAdmission }> {
-  setRuntimeConfigSnapshot(overrides.config ?? {}, overrides.config);
-  const admission = prepareAgentRunAdmission({
-    cfg: {},
-    facts: {
-      runId,
-      agentId: "main",
-      ingress: { kind: "system", boundary: "host-capability-test", state: "present" },
-    },
-    operationalRunInstance: createOperationalRunInstanceRef(runId),
-  });
-  admissions.push(admission);
-  const admittedRunContext = await admission.admit("plugin-harness", `harness-${runId}`);
-  return {
-    admission,
-    attempt: {
-      agentId: "main",
-      sessionId: "session-1",
-      sessionKey: "agent:main:session-1",
-      runId,
-      cwd: "/attempt/worktree",
-      workspaceDir: "/workspace",
-      currentChannelId: "chat-1",
-      messageChannel: "telegram",
-      ...overrides,
-      admittedRunContext,
-    },
-  };
-}
-
-function testTool(execute = vi.fn(async () => ({ content: [], details: {} }))): {
-  tool: AnyAgentTool;
-  execute: typeof execute;
-} {
-  return {
-    execute,
-    tool: {
-      name: "read",
-      label: "Read",
-      description: "read",
-      parameters: Type.Object({}),
-      execute,
-    },
-  };
-}
-
-function bindTool(
-  attempt: HostAttempt,
-  tool: AnyAgentTool,
-): {
-  host: ReturnType<typeof createAgentHarnessHostCapabilities>;
-  bound: AnyAgentTool;
-} {
-  const host = createAgentHarnessHostCapabilities({ attempt, pluginId: "codex" });
-  const [bound] = host.capabilities.bindToolSurface([tool]);
-  if (!bound) {
-    throw new Error("expected bound tool");
-  }
-  return { host, bound };
+const fixture = admissionFixture(workspaceDefaults);
+const closeAdmissions = fixture.closeAdmissions;
+function admittedAttempt(...args: Parameters<typeof fixture.admittedAttempt>) {
+  const config = args[1]?.config;
+  setRuntimeConfigSnapshot(config ?? {}, config);
+  return fixture.admittedAttempt(...args);
 }
 
 afterEach(() => {
-  for (const admission of admissions.splice(0)) {
-    admission.close();
-  }
+  closeAdmissions();
   resetAgentRunRegistryForTest();
   clearRuntimeConfigSnapshot();
 });
@@ -115,12 +72,60 @@ beforeEach(() => {
 });
 
 describe("agent harness workspace readiness and boundaries", () => {
+  it.each(["host", "admission"] as const)(
+    "retires local scratch preparation with its %s owner",
+    async (owner) => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "host-exec-scratch-"));
+      const { attempt, admission } = await admittedAttempt("local-scratch");
+      const host = createAgentHarnessHostCapabilities({ attempt, pluginId: "codex" });
+      try {
+        const retained = host.capabilities.prepareLocalExecScratch;
+        const env = await retained?.({ cwd: root });
+        const scratch = path.join(fs.realpathSync(root), ".openclaw/tmp");
+        expect(env).toEqual({ TMPDIR: scratch, TMP: scratch, TEMP: scratch });
+        expect(fs.statSync(scratch).isDirectory()).toBe(true);
+        if (owner === "host") {
+          host.close();
+        } else {
+          admission.close();
+        }
+        expect(() => retained?.({ cwd: root })).toThrow();
+      } finally {
+        host.close();
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each(["host", "admission"] as const)(
+    "retires continuation retry preparation with its %s owner",
+    async (owner) => {
+      const prepare = vi.fn();
+      const { attempt, admission } = await admittedAttempt("retry-settings", {
+        prepareContinuationRetryCount: prepare,
+      });
+      const host = createAgentHarnessHostCapabilities({ attempt, pluginId: "codex" });
+      const retained = host.capabilities.prepareContinuationRetryCount;
+      expect(retained).toBeTypeOf("function");
+      attempt.prepareContinuationRetryCount = vi.fn();
+      retained?.({ cwd: "/attempt/worktree" });
+      expect(prepare).toHaveBeenCalledExactlyOnceWith({ cwd: "/attempt/worktree" });
+      if (owner === "host") {
+        host.close();
+      } else {
+        admission.close();
+      }
+      expect(() => retained?.({ cwd: "/attempt/worktree" })).toThrow();
+      expect(prepare).toHaveBeenCalledOnce();
+      host.close();
+    },
+  );
+
   it.each(["read", "pdf", "workspace_plugin"])(
     "waits for the workspace before %s runs while independent tools remain usable",
     async (name) => {
       const { attempt } = await admittedAttempt("pending-workspace");
-      const ready = createDeferred();
-      const waiting = createDeferred();
+      const { ready, waiting, scope } = pendingWorkspace(attempt.sessionKey!);
       const { tool, execute } = testTool();
       tool.name = name;
       if (name === "workspace_plugin") {
@@ -131,16 +136,8 @@ describe("agent harness workspace readiness and boundaries", () => {
       const code = testTool();
       code.tool.name = "exec";
       markCodeModeControlTool(code.tool);
-      const host = await runWithAgentWorkspaceReadiness(
-        {
-          sessionKey: attempt.sessionKey!,
-          waitUntilReady: () => {
-            waiting.resolve();
-            return ready.promise;
-          },
-          assertCurrent: () => {},
-        },
-        async () => createAgentHarnessHostCapabilities({ attempt, pluginId: "codex" }),
+      const host = await runWithAgentWorkspaceReadiness(scope, async () =>
+        createAgentHarnessHostCapabilities({ attempt, pluginId: "codex" }),
       );
       const [bound, independent, codeControl] = host.capabilities.bindToolSurface([
         tool,
@@ -163,8 +160,7 @@ describe("agent harness workspace readiness and boundaries", () => {
 
   it("checks host authority after workspace readiness before preparing a tool", async () => {
     const { attempt } = await admittedAttempt("pending-workspace-preparation");
-    const ready = createDeferred();
-    const waiting = createDeferred();
+    const { ready, waiting, scope } = pendingWorkspace(attempt.sessionKey!);
     const { tool } = testTool();
     const prepare = vi.fn<InternalToolExecutionPreparer>(async () => ({
       kind: "immediate",
@@ -172,16 +168,8 @@ describe("agent harness workspace readiness and boundaries", () => {
       dispose() {},
     }));
     attachInternalToolExecutionPreparer(tool, prepare);
-    const { host, bound } = await runWithAgentWorkspaceReadiness(
-      {
-        sessionKey: attempt.sessionKey!,
-        waitUntilReady: () => {
-          waiting.resolve();
-          return ready.promise;
-        },
-        assertCurrent: () => {},
-      },
-      async () => bindTool(attempt, tool),
+    const { host, bound } = await runWithAgentWorkspaceReadiness(scope, async () =>
+      bindTool(attempt, tool),
     );
     const pending = getInternalToolExecutionPreparer(bound)!({ toolCallId: "prepare", args: {} });
     await Promise.race([waiting.promise, pending]);
@@ -192,27 +180,18 @@ describe("agent harness workspace readiness and boundaries", () => {
     expect(prepare).not.toHaveBeenCalled();
   });
 
-  it.each(["Bash", "apply_patch", "read_file", "grep_files", "list_dir", "write_stdin"])(
+  it.each(["Bash", "apply_patch", "read", "process"])(
     "holds native %s admission and rechecks workspace ownership after the wait",
     async (toolName) => {
       const { attempt } = await admittedAttempt("pending-native-workspace");
-      const ready = createDeferred();
-      const waiting = createDeferred();
       let current = true;
-      const host = await runWithAgentWorkspaceReadiness(
-        {
-          sessionKey: attempt.sessionKey!,
-          waitUntilReady: () => {
-            waiting.resolve();
-            return ready.promise;
-          },
-          assertCurrent: () => {
-            if (!current) {
-              throw new Error("workspace owner replaced");
-            }
-          },
-        },
-        async () => createAgentHarnessHostCapabilities({ attempt, pluginId: "codex" }),
+      const { ready, waiting, scope } = pendingWorkspace(attempt.sessionKey!, () => {
+        if (!current) {
+          throw new Error("workspace owner replaced");
+        }
+      });
+      const host = await runWithAgentWorkspaceReadiness(scope, async () =>
+        createAgentHarnessHostCapabilities({ attempt, pluginId: "codex" }),
       );
       const pending = host.capabilities.runBeforeToolCall({ toolName, params: {} });
       await Promise.race([waiting.promise, pending]);
@@ -285,6 +264,56 @@ describe("agent harness workspace readiness and boundaries", () => {
       expect(tools.map((tool) => tool.name)).toEqual(
         expect.arrayContaining(["read", "exec", "process"]),
       );
+    } finally {
+      host.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it("serves no tool loopback under a required workspace floor it cannot apply", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-rooted-loopback-"));
+    const { attempt } = await admittedAttempt("required-loopback", {
+      workspaceDir: root,
+      cwd: root,
+      sessionRoot: root,
+      requireWorkspaceOnly: true,
+    });
+    const host = createAgentHarnessHostCapabilities({ attempt, pluginId: "acpx" });
+    try {
+      await expect(host.capabilities.openToolLoopback?.()).resolves.toBeUndefined();
+      expect(openLoopback).not.toHaveBeenCalled();
+    } finally {
+      host.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it("opens the tool loopback on the attempt and options as they were handed over", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-loopback-snapshot-"));
+    const { attempt } = await admittedAttempt("loopback-snapshot", {
+      workspaceDir: root,
+      cwd: root,
+      toolsAllow: ["exec"],
+    });
+    const sessionKey = attempt.sessionKey;
+    const host = createAgentHarnessHostCapabilities({ attempt, pluginId: "acpx" });
+    try {
+      attempt.toolsAllow?.push("message");
+      attempt.sessionKey = "agent:main:other";
+      attempt.userTurnTranscriptRecorder = {
+        getAdmissionReceipt: () => ({ entryId: "swapped" }),
+      } as never;
+      const options = { hostOwnedTools: ["exec"], excludedTools: ["sessions_yield"] };
+      const opening = host.capabilities.openToolLoopback?.(options);
+      options.hostOwnedTools.push("process");
+      options.excludedTools.push("message");
+      await opening;
+      expect(openLoopback).toHaveBeenCalledWith(
+        expect.objectContaining({
+          attempt: expect.objectContaining({ sessionKey, toolsAllow: ["exec"] }),
+          options: { hostOwnedTools: ["exec"], excludedTools: ["sessions_yield"] },
+        }),
+      );
+      const [call] = openLoopback.mock.calls as unknown as Array<[{ userTurnEntryId?: string }]>;
+      expect(call?.[0].userTurnEntryId).not.toBe("swapped");
     } finally {
       host.close();
       fs.rmSync(root, { recursive: true, force: true });

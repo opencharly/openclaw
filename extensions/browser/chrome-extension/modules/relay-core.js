@@ -1,7 +1,6 @@
 import { normalizeRelayQuery } from "./relay-url.js";
 import { createSerialQueue } from "./serial-queue.js";
 
-/** Tab group shown to the user; an ACL in selected mode and an ownership marker in all mode. */
 export const OPENCLAW_TAB_GROUP_TITLE = "OpenClaw";
 export const ACCESS_MODE_ALL = "all";
 export const ACCESS_MODE_SELECTED = "selected";
@@ -25,7 +24,6 @@ function isLoopbackHost(hostname) {
   if (ipv4?.[1] === "127") {
     return true;
   }
-  // URL canonicalizes mapped loopback addresses to ::ffff:7fxx:xxxx.
   const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(normalized);
   return mapped ? Number.parseInt(mapped[1], 16) >> 8 === 0x7f : false;
 }
@@ -37,7 +35,6 @@ function isAllowedWebSocketUrl(url) {
   return url.protocol === "wss:" || (url.protocol === "ws:" && isLoopbackHost(url.hostname));
 }
 
-/** Wake-up carries only a port; match the relay server's 127.0.0.1 bind address. */
 export function directLoopbackRelayPort(raw) {
   let url;
   try {
@@ -149,13 +146,6 @@ function validatePairingFields(relayUrl, token, gatewayUrl) {
   };
 }
 
-/**
- * Parse a pairing string printed by `openclaw browser extension pair`.
- * Native local and direct-remote pairings use the Gateway route; local manual,
- * browser-node, and legacy local pairings use the host relay route.
- * The additive gateway hint is not a credential; old extensions safely pass
- * it through to the relay while new extensions remove it before connecting.
- */
 export function parsePairingString(raw) {
   const trimmed = String(raw ?? "").trim();
   const hashIndex = trimmed.indexOf("#");
@@ -189,7 +179,6 @@ export function parsePairingString(raw) {
   return validatePairingFields(parsed.toString(), token, gatewayUrl);
 }
 
-/** Validate the canonical tuple persisted in chrome.storage.local. */
 function parseStoredPairing(stored) {
   if (!stored || typeof stored !== "object" || Array.isArray(stored)) {
     return null;
@@ -207,8 +196,8 @@ function parseStoredPairing(stored) {
   return parsed;
 }
 
-/** Own serialized validation and mutation at the extension pairing storage boundary. */
-export function createPairingConfigStore(storage) {
+export function createPairingConfigStore() {
+  const storage = chrome.storage.local;
   const run = createSerialQueue();
   let invalidObserved = false;
   let invalidationRevision = 0;
@@ -251,8 +240,6 @@ export function createPairingConfigStore(storage) {
             if (stored.authVersion === undefined) {
               repairs.authVersion = 2;
             }
-            // Pairings created before access modes promised group-only access.
-            // Unknown future/corrupt values fail closed without discarding the key.
             if (
               stored[ACCESS_MODE_KEY] !== ACCESS_MODE_ALL &&
               stored[ACCESS_MODE_KEY] !== ACCESS_MODE_SELECTED
@@ -310,13 +297,11 @@ export function createPairingConfigStore(storage) {
   };
 }
 
-/** Exponential reconnect backoff: 1s, 2s, 4s ... capped at 30s. */
 export function reconnectDelayMs(attempt) {
   const capped = Math.min(Math.max(0, attempt), 5);
   return Math.min(1000 * 2 ** capped, 30_000);
 }
 
-/** Normalize a chrome.tabs.Tab into the relay's tab info shape. */
 export function toRelayTabInfo(tab) {
   return {
     tabId: tab.id,

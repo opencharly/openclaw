@@ -1,5 +1,6 @@
 import {
   getReplyPayloadMetadata,
+  readReplyPayloadSourceOccurrence,
   setReplyPayloadMetadata,
   type ReplyPayload,
 } from "../../auto-reply/reply-payload.js";
@@ -16,6 +17,15 @@ type DirectPendingFinalCustody = Pick<ChannelDeliveryInfo, "bindPendingFinalDeli
   onPlatformSendDispatch: () => Promise<void>;
   release: () => void;
 };
+
+export class PendingFinalDeliveryNotOwnedError extends PlatformMessageNotDispatchedError {
+  constructor(state: string) {
+    super("Pending final delivery ownership changed before platform dispatch", {
+      cause: new Error(`pending final delivery is ${state}`),
+      retryable: false,
+    });
+  }
+}
 
 export const NO_PENDING_FINAL_CUSTODY: DirectPendingFinalCustody = {
   assertPlatformSendAuthorized: () => undefined,
@@ -52,7 +62,6 @@ export async function createDirectPendingFinalCustody(
     assertPlatformSendAuthorized: () => assertSessionWriterDeliveryAuthorized(authority),
     release,
     onPlatformSendDispatch: async () => {
-      // One logical delivery retains custody across all of its physical posts.
       await (admission ??= (async () => {
         if (!completion) {
           return;
@@ -62,10 +71,7 @@ export async function createDirectPendingFinalCustody(
           "queued",
         ]);
         if (result.state !== "unknown") {
-          throw new PlatformMessageNotDispatchedError(
-            "Pending final delivery ownership changed before platform dispatch",
-            { cause: new Error(`pending final delivery is ${result.state}`) },
-          );
+          throw new PendingFinalDeliveryNotOwnedError(result.state);
         }
       })());
       assertSessionWriterDeliveryAuthorized(authority);
@@ -73,12 +79,15 @@ export async function createDirectPendingFinalCustody(
   };
 }
 
-export function toCoreManagedDeliveryInfo(info: ChannelDeliveryInfo) {
+export function toCoreManagedDeliveryInfo(info: ChannelDeliveryInfo, payload: ReplyPayload) {
+  const blockSource = info.kind === "block" ? readReplyPayloadSourceOccurrence(payload) : undefined;
   return {
     kind: info.kind,
     ...(info.participant ? { participant: info.participant } : {}),
     ...(info.assistantMessageIndex === undefined
       ? {}
       : { assistantMessageIndex: info.assistantMessageIndex }),
+    ...(blockSource ? { blockSourceRange: blockSource.sourceRange } : {}),
+    ...(info.adoptProgressDraft ? { adoptProgressDraft: info.adoptProgressDraft } : {}),
   };
 }

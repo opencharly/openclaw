@@ -1,14 +1,16 @@
+import { sqlPublicationAnchor } from "../../infra/sql-connection.js";
 import { stageSqliteTransactionState } from "../../infra/sqlite-post-commit.js";
 import {
   sessionChanges,
   type SessionRowChange,
   type SessionRowFacts,
 } from "../../sessions/session-row-changes.js";
+import { invalidateOpenClawAgentWritableProjections } from "../../state/openclaw-agent-db-borrower.js";
 import { findOpenClawAgentDatabaseIdentity } from "../../state/openclaw-agent-db-identity.js";
-import { invalidateOpenClawAgentWritableProjections } from "../../state/openclaw-agent-db-lifecycle.js";
 import { invalidateOpenClawAgentReadOnlyProjections } from "../../state/openclaw-agent-db-readonly-scope.js";
 import {
   publishRetainedSessionEntryChange,
+  markSessionSharingAuthorityUnknown,
   recordCommittedSessionEntryPublication,
   recordCommittedSessionMetadataPublication,
   retainedSharingReads,
@@ -32,11 +34,6 @@ import {
   type SessionEntryPublicationRecord,
   type SessionEntryCreationOperation,
 } from "./session-accessor.sqlite-entry-cache.types.js";
-import {
-  commitIncognitoSessionSharingFacts,
-  commitIncognitoSessionSharingField,
-  publishIncognitoSessionEntryChange,
-} from "./session-accessor.sqlite-incognito-sharing.js";
 import {
   publishRetainedSessionEntryPredicate,
   publishRetainedSessionGeneration,
@@ -67,7 +64,7 @@ export function bindPreparedSessionEntryPublication(
   preparedSharingChanges.changes.set(change, record);
 }
 
-export function bindSessionEntryPublicationSource<T extends SessionRowChange>(
+function bindSessionEntryPublicationSource<T extends SessionRowChange>(
   change: T,
   database: SessionEntryCacheDatabase,
 ): T {
@@ -100,10 +97,8 @@ export function emitPreparedSessionSharingChange(
   if (record.kind === "metadata") {
     const seal = () => sealSessionEntryPublicationSource(record.prepared.source);
     if (
-      !stageSqliteTransactionState(database.db, {
-        stage() {},
+      !stageSqliteTransactionState(sqlPublicationAnchor(database.db), {
         commit: seal,
-        rollback() {},
       })
     ) {
       seal();
@@ -121,29 +116,30 @@ export function invalidateSessionEntryCaches(databaseIdentity: string): void {
   );
 }
 
-/** Retire all facts in a failed installation, including pending older worker receipts. */
-export function invalidateSessionEntryPublication(
+function invalidateSessionEntryPublication(
   database: SessionEntryCacheDatabase,
   sessionKey: string,
+  authorityChanged = true,
 ): void {
-  publishRetainedSessionEntryChange(database, sessionKey, undefined, undefined, false);
-  if (!database.db.location()) {
-    commitIncognitoSessionSharingFacts(database.db, sessionKey, null);
+  if (authorityChanged) {
+    markSessionSharingAuthorityUnknown(database, sessionKey);
   }
+  publishRetainedSessionEntryChange(database, sessionKey, undefined, undefined, false);
 }
 
-/** A committed metadata-only worker write invalidates caches without changing retained identity. */
 export function publishSessionEntryWorkerMetadataInvalidation(params: {
   agentId: string;
   storePath: string;
   databaseIdentity: string;
   sessionKey: string;
   entry?: SessionEntry;
+  fullEntry?: SessionEntry;
 }): void {
   invalidateSessionEntryCaches(params.databaseIdentity);
   for (const read of retainedSharingReads(params.databaseIdentity, params.sessionKey) ?? []) {
     publishRetainedSessionEntryPredicate(read, params.entry, params.entry !== undefined, {
       preserveMatchingEntry: true,
+      fullEntry: params.fullEntry,
     });
   }
   const change: SessionRowChange = {
@@ -169,7 +165,6 @@ function creationMatchesDatabase(creation: CreationRecord, database: SessionEntr
         findOpenClawAgentDatabaseIdentity(database)?.identity === creation.source.databaseIdentity;
 }
 
-/** Canonical creation scopes provenance only; caller and target guards still authorize each write. */
 export async function withSessionEntryCreationPublication<T>(
   params: {
     agentId: string;
@@ -186,7 +181,6 @@ export async function withSessionEntryCreationPublication<T>(
   ),
   run: (operation: SessionEntryCreationOperation) => Promise<T>,
 ): Promise<T> {
-  // Creation must reach the replica even before its first reader or after lifecycle cleanup.
   const { ensureReplicaSubscription } = await import("./session-actor-replica.js");
   ensureReplicaSubscription();
   const operation = createSessionEntryCreationOperation();
@@ -208,7 +202,6 @@ export async function withSessionEntryCreationPublication<T>(
   }
 }
 
-/** Reenter only this operation's provenance after another owner restores its own context. */
 export function runWithSessionEntryCreationPublication<T>(
   operation: SessionEntryCreationOperation,
   run: () => Promise<T>,
@@ -224,7 +217,6 @@ export function assertSessionEntryCreationPublication(
   assertSessionEntryCreationTarget(preparedSharingChanges.operations.get(operation), target);
 }
 
-/** Only the actual inserted-placeholder producer supplies these known row facts. */
 export function publishSessionEntryPlaceholderInsertion(
   database: SessionEntryCacheDatabase & { path: string },
   params: { sessionKey: string; sessionId: string },
@@ -246,7 +238,6 @@ export function publishSessionEntryPlaceholderInsertion(
     placeholder,
     committed: false,
   };
-  const incognito = !database.db.location();
   let staged = false;
   staged = publishTrackedCacheUpdate(
     database,
@@ -263,9 +254,6 @@ export function publishSessionEntryPlaceholderInsertion(
         publishRetainedSessionGeneration(read, undefined, staged);
         read.facts = facts;
       }
-      if (incognito) {
-        commitIncognitoSessionSharingFacts(database.db, sessionKey, facts ?? null);
-      }
       sessionEntryCaches.delete(database.db);
       receipt.committed = staged;
     },
@@ -279,37 +267,40 @@ export function publishSessionEntryPlaceholderInsertion(
   });
 }
 
-export function publishSessionSharingFieldChange(
+export function commitSessionSharingFieldChange(
+  database: SessionEntryCacheDatabase | string,
+  sessionKey: string,
+  change: Extract<SessionRowFacts, { kind: "member" | "owner" | "category" }>,
+): void {
+  recordCommittedSessionMetadataPublication(database, sessionKey, change);
+  for (const read of retainedSharingReads(database, sessionKey) ?? []) {
+    if (read.acquisition) {
+      if (change.kind === "member") {
+        recordAcquiringSessionMember(read.acquisition, change);
+      } else {
+        recordAcquiringSessionEntry(read.acquisition, undefined, undefined);
+      }
+    } else if (read.facts) {
+      read.facts = updateSessionSharingField(read.facts, change);
+    }
+  }
+}
+
+function publishSessionSharingFieldChange(
   database: SessionEntryCacheDatabase,
   sessionKey: string,
   change: Extract<SessionRowFacts, { kind: "member" | "owner" | "category" }>,
 ): void {
   publishTrackedCacheUpdate(
     database,
-    () => {
-      // A newer write invalidates a delayed cache receipt; the next read reloads it.
-      recordCommittedSessionMetadataPublication(database, sessionKey, change);
-      for (const read of retainedSharingReads(database, sessionKey) ?? []) {
-        if (read.acquisition) {
-          if (change.kind === "member") {
-            recordAcquiringSessionMember(read.acquisition, change);
-          } else {
-            // A pending worker snapshot cannot establish which field assignment it read.
-            recordAcquiringSessionEntry(read.acquisition, undefined, undefined);
-          }
-        } else if (read.facts) {
-          read.facts = updateSessionSharingField(read.facts, change);
-        }
-      }
-      commitIncognitoSessionSharingField(database.db, sessionKey, change);
-    },
+    () => commitSessionSharingFieldChange(database, sessionKey, change),
     () =>
       stageSessionSharingPublication(
         database,
         sessionKey,
         change.kind === "category" ? undefined : change,
       ),
-    () => invalidateSessionEntryPublication(database, sessionKey),
+    () => invalidateSessionEntryPublication(database, sessionKey, change.kind !== "category"),
   );
 }
 
@@ -322,12 +313,12 @@ export function publishSessionSharingMemberChange(
   publishSessionSharingFieldChange(database, sessionKey, member);
   emitPreparedSessionSharingChange(database, sessionKey, agentId, member);
 }
-/** Publish sharing state before the listing projection and its public change event. */
 export function publishSessionSharingEntryChange(
   database: SessionEntryCacheDatabase & { path: string },
   update: {
     sessionKey: string;
     entry?: SessionEntry;
+    fullEntry?: SessionEntry;
     previousEntry?: Pick<SessionEntry, "sessionId" | "lifecycleRevision">;
     facts?: SessionRowFacts;
   },
@@ -338,15 +329,20 @@ export function publishSessionSharingEntryChange(
     return;
   }
   const sharingUnchanged = facts?.kind === "unchanged" || facts?.kind === "participants";
-  const incognito = !database.db.location();
   const sharingEntry = update.entry ? projectSessionSharingEntry(update.entry) : undefined;
   if (sharingUnchanged) {
     publishTrackedCacheUpdate(
       database,
       () =>
-        recordCommittedSessionMetadataPublication(database, update.sessionKey, facts, update.entry),
+        recordCommittedSessionMetadataPublication(
+          database,
+          update.sessionKey,
+          facts,
+          update.entry,
+          update.fullEntry,
+        ),
       undefined,
-      () => invalidateSessionEntryPublication(database, update.sessionKey),
+      () => invalidateSessionEntryPublication(database, update.sessionKey, false),
     );
   }
   const previousIdentity = update.previousEntry && {
@@ -364,13 +360,11 @@ export function publishSessionSharingEntryChange(
           previousIdentity,
           sharingEntry !== undefined || facts?.kind === "removed",
           update.entry,
+          update.fullEntry,
         );
       },
-      !incognito ? () => stageSessionSharingPublication(database, update.sessionKey) : undefined,
+      () => stageSessionSharingPublication(database, update.sessionKey, undefined, sharingEntry),
       () => invalidateSessionEntryPublication(database, update.sessionKey),
     );
-  }
-  if (incognito && !sharingUnchanged) {
-    publishIncognitoSessionEntryChange(database, update);
   }
 }

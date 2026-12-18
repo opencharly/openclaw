@@ -38,6 +38,8 @@ configured item registry.
   conversation text before sharing it.
 - The plugin invokes `op` once per cache miss. It does not retry rate limits or
   other failures.
+- Stopping the agent turn cancels an active `op` read. The configured CLI timeout
+  still applies independently.
 - Each `op` call runs with a minimal environment that disables 1Password
   desktop-app integration (`OP_LOAD_DESKTOP_APP_SETTINGS=false`,
   `OP_BIOMETRIC_UNLOCK_ENABLED=false`), so a 1Password app installed on the
@@ -291,6 +293,14 @@ when the attempt failed, and a truncated reason. The reason is stored as
 supplied; the broker never adds the fetched value to the audit log.
 
 ## 1Password CLI behavior
+
+The SecretRef resolver runs `op read`. On a nonzero exit, its protocol error
+includes up to 512 characters from the end of stderr after secret redaction.
+It removes the service-account token and any captured secret stdout from that
+detail. Both output streams are capped at 64 KiB; exceeding either cap stops
+the read and returns an output-limit error without child output. Gateway
+degradation warnings still use generic provider failure reasons. After fixing
+the underlying problem, run `openclaw secrets reload` to retry cold owners.
 
 Each cache miss runs `op item get` with the configured item, vault, and exact
 field selector, JSON output, a bounded timeout, and `--cache=false`. The child

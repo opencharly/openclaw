@@ -1,16 +1,16 @@
 import type { DatabaseSync } from "node:sqlite";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { resolveGlobalSingleton } from "../shared/global-singleton.js";
+import type { EngineConnection } from "./sql-connection.js";
+import { sqlPublicationAnchor } from "./sql-connection.js";
 import { createSqliteLifecycleAggregateError } from "./sqlite-lifecycle-errors.js";
 
 type PendingTransactionState = {
-  /** Fence transferable readers immediately before the physical COMMIT. */
   prepareCommit?: () => void;
   commit: () => void;
   prepareObservers?: () => void;
-  /** Retire facts on failed installation or unknown native outcome. Must not throw. */
   invalidate?: (error: unknown) => void;
-  rollback: (error: unknown) => void;
+  rollback?: (error: unknown) => void;
 };
 
 const log = createSubsystemLogger("sqlite/publication");
@@ -29,14 +29,9 @@ function committedPublicationState(
     commit: publication.installFacts,
     prepareObservers: publication.installProjection,
     invalidate: publication.invalidate,
-    rollback: () => {},
   };
 }
 
-/**
- * Installation is synchronous, including failure fencing. Observers cannot turn a
- * committed write into a failed transaction or prevent another owner's receipt.
- */
 function installCommittedState(
   states: readonly PendingTransactionState[],
   publications: readonly (() => void)[],
@@ -52,8 +47,6 @@ function installCommittedState(
   for (const state of states) {
     install(state, state.commit);
   }
-  // Fence before projection consumers, and again after their installations: an
-  // overlapping later delta must not accidentally certify an incomplete batch.
   const invalidate = () => {
     let fenced = true;
     for (const [state, error] of failures) {
@@ -77,12 +70,9 @@ function installCommittedState(
   }
   const fenced = invalidate();
   if (failures.size > 0) {
-    // Do not log callback errors: they may embed stored values or credentials.
     try {
       log.error("Committed SQLite facts could not be installed", { count: failures.size, fenced });
-    } catch {
-      // Diagnostics cannot change the durable outcome.
-    }
+    } catch {}
   }
   if (!fenced) {
     return;
@@ -93,14 +83,11 @@ function installCommittedState(
     } catch {
       try {
         log.error("SQLite post-commit notification failed");
-      } catch {
-        // Continue delivering the remaining committed publications.
-      }
+      } catch {}
     }
   }
 }
 
-/** Use the same phase ordering for an already committed worker receipt. */
 export function publishSqliteCommittedState(
   publication: SqliteCommittedPublication | readonly SqliteCommittedPublication[],
 ): void {
@@ -111,24 +98,17 @@ export function publishSqliteCommittedState(
   );
 }
 
-/** Stage a complete owner publication; native savepoints share the outer commit. */
 export function stageSqliteCommittedPublication(
-  db: DatabaseSync,
+  db: EngineConnection,
   publication: SqliteCommittedPublication,
 ): boolean {
-  if (
-    !stageSqliteTransactionState(db, {
-      stage: () => {},
-      ...committedPublicationState(publication),
-    })
-  ) {
+  if (!stageSqliteTransactionState(db, committedPublicationState(publication))) {
     return false;
   }
   deferSqlitePostCommitPublication(db, publication.notify);
   return true;
 }
 
-// One connection can cross native and transformed SDK module graphs mid-transaction.
 const pendingPublications = resolveGlobalSingleton(
   Symbol.for("openclaw.sqlitePostCommitPublications"),
   () => new WeakMap<DatabaseSync, Array<() => void>>(),
@@ -138,14 +118,15 @@ const pendingTransactionState = resolveGlobalSingleton(
   () => new WeakMap<DatabaseSync, PendingTransactionState[]>(),
 );
 
-/** Snapshots read within this managed transaction can still roll back. */
-export function hasSqlitePostCommitScope(db: DatabaseSync): boolean {
-  return pendingPublications.has(db);
+export function hasSqlitePostCommitScope(db: EngineConnection): boolean {
+  return pendingPublications.has(sqlPublicationAnchor(db));
 }
 
-/** Publications are non-throwing observers, never part of a durable transaction's result. */
-export function deferSqlitePostCommitPublication(db: DatabaseSync, publish: () => void): boolean {
-  const pending = pendingPublications.get(db);
+export function deferSqlitePostCommitPublication(
+  db: EngineConnection,
+  publish: () => void,
+): boolean {
+  const pending = pendingPublications.get(sqlPublicationAnchor(db));
   if (!pending) {
     return false;
   }
@@ -153,19 +134,15 @@ export function deferSqlitePostCommitPublication(db: DatabaseSync, publish: () =
   return true;
 }
 
-/**
- * Stage private transaction-local state that publishes before fallible observers.
- * Observer preparation follows every committed state update. All callbacks must not throw.
- */
 export function stageSqliteTransactionState(
-  db: DatabaseSync,
-  state: PendingTransactionState & { stage: () => void },
+  db: EngineConnection,
+  state: PendingTransactionState & { stage?: () => void },
 ): boolean {
-  const pending = pendingTransactionState.get(db);
+  const pending = pendingTransactionState.get(sqlPublicationAnchor(db));
   if (!pending) {
     return false;
   }
-  state.stage();
+  state.stage?.();
   pending.push({
     prepareCommit: state.prepareCommit,
     commit: state.commit,
@@ -176,9 +153,8 @@ export function stageSqliteTransactionState(
   return true;
 }
 
-/** Tentative native writes stay private until their owner's final commit guard succeeds. */
-export function prepareSqliteTransactionCommit(db: DatabaseSync): void {
-  for (const state of pendingTransactionState.get(db) ?? []) {
+export function prepareSqliteTransactionCommit(db: EngineConnection): void {
+  for (const state of pendingTransactionState.get(sqlPublicationAnchor(db)) ?? []) {
     state.prepareCommit?.();
   }
 }
@@ -194,7 +170,7 @@ function rollbackTransactionState(
       if (outcome === "unknown" && state.invalidate) {
         state.invalidate(error);
       } else {
-        state.rollback(error);
+        state.rollback?.(error);
       }
     } catch (failure) {
       failures.push(failure);
@@ -209,42 +185,12 @@ function rollbackTransactionState(
   }
 }
 
-/** Install a received commit without borrowing a reentrant native transaction's rollback scope. */
-export function withSqliteCommittedPublications<T>(db: DatabaseSync, stage: () => T): T {
-  const outerPublications = pendingPublications.get(db);
-  const outerState = pendingTransactionState.get(db);
-  const publications: Array<() => void> = [];
-  const states: PendingTransactionState[] = [];
-  pendingPublications.set(db, publications);
-  pendingTransactionState.set(db, states);
-  let result: T;
-  try {
-    result = stage();
-  } catch (error) {
-    rollbackTransactionState(states, error);
-    throw error;
-  } finally {
-    if (outerPublications) {
-      pendingPublications.set(db, outerPublications);
-    } else {
-      pendingPublications.delete(db);
-    }
-    if (outerState) {
-      pendingTransactionState.set(db, outerState);
-    } else {
-      pendingTransactionState.delete(db);
-    }
-  }
-  installCommittedState(states, publications);
-  return result;
-}
-
-/** A lost transaction invalidates every savepoint's staged state and observers. */
 export function discardSqliteTransactionState(
-  db: DatabaseSync,
+  database: EngineConnection,
   error: unknown,
   outcome: "rolled-back" | "unknown" = "unknown",
 ): void {
+  const db = sqlPublicationAnchor(database);
   pendingPublications.get(db)?.splice(0);
   const rolledBackState = pendingTransactionState.get(db)?.splice(0) ?? [];
   pendingPublications.delete(db);
@@ -252,9 +198,12 @@ export function discardSqliteTransactionState(
   rollbackTransactionState(rolledBackState, error, outcome);
 }
 
-/** Nested rollback restores staged state and discards observers; savepoints wait for outer commit. */
-export function withSqlitePostCommitPublications<T>(db: DatabaseSync, transaction: () => T): T {
-  const nested = db.isTransaction || pendingPublications.has(db);
+export function withSqlitePostCommitPublications<T>(
+  database: EngineConnection,
+  transaction: () => T,
+): T {
+  const db = sqlPublicationAnchor(database);
+  const nested = database.isTransaction || pendingPublications.has(db);
   const publications = nested ? pendingPublications.get(db) : [];
   const transactionState = nested ? pendingTransactionState.get(db) : [];
   const publicationStart = publications?.length ?? 0;

@@ -5,7 +5,6 @@ import {
   createUpstreamProviderCatalog,
   listProviderCatalogSnapshotEntries,
   projectProviderCatalogSnapshotRows,
-  type LiveModelCatalogFetchGuard,
   type ProviderCatalogSnapshot,
   type ProjectedUpstreamProviderCatalogModel as OpencodeZenModelDefinition,
 } from "openclaw/plugin-sdk/provider-catalog-live-runtime";
@@ -52,7 +51,6 @@ const OPENCODE_ZEN_PROVIDER_ROUTE = {
 const opencodeZenCatalog = createUpstreamProviderCatalog({
   providerId: PROVIDER_ID,
   seed: OPENCODE_ZEN_SEED_CATALOG,
-  // Zen refreshes lifecycle entirely from upstream; Go retains omitted seed lifecycle.
   upstreamSeed: new Map(
     Array.from(OPENCODE_ZEN_SEED_CATALOG, ([id, { model }]) => [id, { model }]),
   ),
@@ -79,14 +77,23 @@ const opencodeZenCatalog = createUpstreamProviderCatalog({
   auditContext: "opencode-zen-model-discovery",
   starterModelAuditContext: "opencode-zen-onboarding-model-discovery",
   isStaticEntryActive: (entry) => entry?.status !== "deprecated",
+  decorateModel: (model) =>
+    model.id === "kimi-k3"
+      ? {
+          ...model,
+          compat: {
+            ...model.compat,
+            supportedReasoningEfforts: OPENCODE_ZEN_SEED_CATALOG.get(model.id)?.model.compat
+              ?.supportedReasoningEfforts,
+          },
+        }
+      : model,
 });
 
 export async function prepareOpencodeZenModel(params: {
   modelId: string;
-  fetchGuard?: LiveModelCatalogFetchGuard;
-  signal?: AbortSignal;
 }): Promise<ProviderRuntimeModel | undefined> {
-  const snapshot = await opencodeZenCatalog.refreshMetadata(params);
+  const snapshot = await opencodeZenCatalog.refreshMetadata({});
   return snapshot?.get(params.modelId.trim().toLowerCase())?.model;
 }
 

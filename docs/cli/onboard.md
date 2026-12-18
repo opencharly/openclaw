@@ -90,14 +90,36 @@ not overwrite the existing skill.
 
 ## Flags
 
+Local non-interactive onboarding migrates legacy credential JSON before applying
+an auth choice. It uses Doctor's verified SQLite import and archives the original
+files. Migration warnings name any recovery still needed. Deployment wrappers
+should pass credentials through supported onboarding or model-auth commands
+instead of writing `auth-profiles.json` or modifying SQLite directly.
+
 - `--classic`: opens the full step-by-step wizard. It cannot be combined with
-  `--non-interactive`; omit `--classic` for automated setup.
-- `--agent-name <name>`: names the first agent when no roster exists. Interactive
-  onboarding asks **What should we call your first agent?** and suggests `main`;
-  non-interactive onboarding keeps `main` unless this flag is provided. The id
+  `--non-interactive`; omit `--classic` for automated setup. Its provider
+  picker marks the current default model's provider **currently configured**
+  and offers **Keep current config** first. When that provider's sign-in has
+  expired or can no longer renew, it is marked **sign-in expired** and lists
+  its sign-in methods before **Keep current config**.
+- `--agent-name <name>`: names the first agent when no roster exists. Without this flag,
+  interactive setup creates the single agent with ID `main` and no display name.
+  The first chat introduces it as Molty. Non-interactive onboarding keeps `main`. The id
   `main` is not reserved: if you later recreate it beside a named agent, run
   `openclaw doctor --fix` first when creation reports legacy-session or
   shared-auth ownership still attached to the old `main` installation.
+- `--team`: creates the bundled small team instead of a single agent: a
+  coordinator plus the `researcher`, `writer`, and `reviewer` specialists, each
+  in its own `<workspace>/<agent-id>` folder. `--agent-name` names the
+  coordinator; without it, interactive onboarding asks **What should we call
+  your chief of staff?** and suggests `coordinator`, and non-interactive
+  onboarding uses `coordinator`. Local guided or non-interactive onboarding
+  only: combining `--team` with `--classic`, a remote target, or an import
+  (`--flow import`, `--import-from`, `--import-source`) is rejected. If an agent
+  roster already exists the run stops and points at
+  `openclaw agents team create`. See
+  [CLI onboarding hub](/start/wizard#choose-one-agent-or-a-team) for the team
+  prompts, completion checks, and recovery.
 - `--flow quickstart`: opens the classic wizard with minimal prompts, uses
   a generated Gateway secret by default, without asking you to choose token or
   password. Existing password and trusted-proxy configurations are preserved. Explicit local Gateway flags such as
@@ -111,7 +133,7 @@ not overwrite the existing skill.
   still requires password mode. The mode selects the configured secret;
   clients can send it in either `auth.token` or `auth.password`.
 - `--flow import`: runs a detected migration provider (for example Hermes via `--import-from hermes`) against a fresh setup. After confirmation, onboarding stages config, credentials, workspace files, memory, and skills under private temporary targets; imported inference must pass a live completion before workspace and agent state are promoted and configuration is committed. Failure or cancellation before promotion leaves the live target untouched. External activation steps that cannot be rolled back, such as Codex plugin installation, run afterward and remain retryable from the migration report. Migration import options (`--flow import`, `--import-from`, `--import-source`, and `--import-secrets`) cannot be combined with `--reset`; run the import without `--reset`. Use [`openclaw migrate`](/cli/migrate) for dry-run plans, overwrite mode, verified backups, reports, and exact mappings.
-- `--remote-url`, `--remote-token`, and `--remote-password`: prefill the classic remote Gateway step and override stored remote values for this run. Pass either a token or a password, not both. Changing the URL does not reuse stored credentials unless you also provide a new token or password. The interactive step asks for one **Gateway secret**, whether the remote Gateway calls it a token or password, and stores it as `gateway.remote.token`. Credentials stay masked and follow the plaintext or SecretRef storage choice. Leave the secret blank and confirm to keep an existing credential. To connect without a shared secret, leave it blank, decline keeping an existing credential if offered, then explicitly confirm **Continue without a Gateway secret?**. Reference storage offers the same confirmation before asking for the reference.
+- `--remote-url`, `--remote-token`, and `--remote-password`: prefill the classic remote Gateway step and override stored remote values for this run. Pass either a token or a password, not both. Equivalent URL spellings, such as a trailing slash or an explicit default port, preserve saved credentials and transport settings. Changing the host, path, or query selects a different credential target. A newly discovered SSH tunnel also selects a new target, even with the same loopback URL. The interactive step asks for one **Gateway secret**, whether the remote Gateway calls it a token or password, and stores it as `gateway.remote.token`. Credentials stay masked and follow the plaintext or SecretRef storage choice. Leave the secret blank and confirm to keep an existing credential. To connect without a shared secret, leave it blank, decline keeping an existing credential if offered, then explicitly confirm **Continue without a Gateway secret?**. Reference storage offers the same confirmation before asking for the reference.
 - `--modern` is a compatibility alias for the OpenClaw conversational setup
   assistant. It uses the same live-inference gate as `openclaw setup` and
   accepts only `--workspace`, `--agent-name`, `--accept-risk`,
@@ -121,8 +143,8 @@ not overwrite the existing skill.
 ## Guided flow
 
 Plain `openclaw onboard` starts the guided flow. It shows the security notice,
-asks for the first agent's name when no roster exists, then asks one discovery
-question up front: **full access** (recommended — setup looks for
+offers one agent or a small team when no roster exists, and lets you choose
+how it discovers AI access: **full access** (recommended — setup looks for
 AI apps, keys, and local runtimes automatically) or **ask first** (setup asks
 once before looking around, or lets you configure manually). The
 choice persists as `wizard.accessMode`. With discovery allowed, onboarding
@@ -141,12 +163,13 @@ and the picker waits for your next choice. Cancellation stops the attempt withou
 trying another provider.
 
 The provider picker includes installed and installable official providers.
-Choose **More…** for additional provider groups; regions, plans, and auth methods
+Choose **More…** to search every available provider group, including the ones
+on the first screen; regions, plans, and auth methods
 then appear in a second menu. Supported browser or device sign-in and masked
 API-key or token methods use the same live completion path. OpenClaw persists
 only the verified model route and its credential after the test succeeds; a
 failed candidate does not replace the configured model or save the attempted
-credential. In local onboarding, **Skip for now** prepares the named agent's
+credential. In local onboarding, **Skip for now** prepares the agent's
 workspace and local Gateway configuration, then exits without starting the Gateway
 or AI chat. Rerun `openclaw onboard` when you are ready to connect AI; interrupted
 baseline setup resumes under its existing onboarding owner.
@@ -192,8 +215,13 @@ On headless Linux, WSL without an opener, or over SSH without a display, it prin
 copy-pasteable dashboard URL, including an SSH port-forward command for a
 loopback Gateway, and waits up to five minutes. A successful connection
 continues in the browser; an unreachable Gateway or a timeout falls back to the
-same terminal hatch as before. Pass `--tui` to skip the browser handoff and
-force that terminal hatch.
+terminal. Pass `--tui` to go straight there. On a fresh single-agent setup with a
+running Gateway, whichever client opens shows **🦞 Welcome to OpenClaw**, an empty
+saved conversation. Your configured model then writes the greeting without waiting
+for you to type. The agent uses the name you supplied or wrote in `IDENTITY.md`, or
+Molty with the lobster avatar by default. If you pass `--tui` and decline the
+background service, no Gateway is running, so the terminal opens an ordinary first
+chat without the saved welcome.
 If applying setup fails after inference succeeds, the status identifies workspace,
 Gateway, or general setup failure rather than an AI check failure. The detailed
 error keeps its recovery guidance, and onboarding falls back to the conversational OpenClaw
@@ -217,6 +245,10 @@ non-inference setup and repair, run `openclaw setup`; `openclaw onboard
 --modern` is a compatibility alias through the same inference gate. The classic
 wizard can optionally verify the default model with a live completion, but
 OpenClaw will not start until its own live inference check passes.
+
+After a manual package upgrade, classic local setup checks whether the existing agent
+database needs migration before saving setup choices. If prompted, stop the Gateway
+and running agents, run `openclaw doctor --fix`, and start setup again.
 
 In an interactive terminal, bare `openclaw` (no subcommand) routes by config
 state:
@@ -267,7 +299,13 @@ acknowledgement, so invoking `--reset` can move state to Trash before you can
 decline that prompt. After reset, the command runs guided, classic, or
 non-interactive onboarding according to the other flags.
 
-Session reset permanently removes stored SQLite history and its owned archive
+Onboarding reset requires readable configuration and SQLite storage. With
+PostgreSQL configured, rerun onboarding without `--reset`, or use
+`openclaw database port --to sqlite` before resetting. Reset keeps database
+state, so discarding PostgreSQL routing would leave that state inaccessible.
+For a file-only reset without starting onboarding, use `openclaw reset --scope config`.
+
+Session reset permanently removes stored history from the configured database and its owned archive
 files through the same cleanup as [`openclaw reset`](/cli/reset). It preserves
 auth profiles and unrelated database state. Stop any running Gateway first;
 onboarding refuses session cleanup while another process owns the state directory.
@@ -297,6 +335,13 @@ OPENCLAW_LOCALE=en openclaw onboard # Explicit English override
 ## Non-interactive setup
 
 `--non-interactive` requires `--accept-risk` (acknowledges that agents are powerful and full system access is risky). `--mode` defaults to `local`.
+
+Replacing an existing provider credential saves it inactive and prints a
+`models auth activate` command; setup does not automatically switch your working
+connection or continue to daemon installation. Temporary credential staging files
+are removed after their databases close. If removal remains blocked, setup warns
+with the leftover directory path without hiding the provider result or activation
+instructions. Remove that directory manually once the lock clears.
 
 ### Required external plugins
 
@@ -338,7 +383,11 @@ openclaw onboard --non-interactive --accept-risk --skip-health \
   --custom-image-input
 ```
 
-`--custom-api-key` is optional; if omitted, onboarding checks `CUSTOM_API_KEY` in env. OpenClaw marks common vision model IDs (GPT-4o/4.1/5.x, Claude 3/4, Gemini, Qwen-VL, LLaVA, Pixtral, and similar) as image-capable automatically. Pass `--custom-image-input` for unknown custom vision IDs, or `--custom-text-input` to force text-only metadata. Use `--custom-compatibility openai-responses` for OpenAI-compatible endpoints that support `/v1/responses` but not `/v1/chat/completions`; valid values are `openai` (default), `openai-responses`, `anthropic`.
+`--custom-api-key` is optional; if omitted, onboarding checks `CUSTOM_API_KEY` in env. For an endpoint that does not enforce authentication, pass `--custom-no-auth` instead. This persists `auth: "none"` and skips credential lookup, including `CUSTOM_API_KEY`. Do not combine it with `--custom-api-key`. Explicit no-auth requires the effective `openai-completions` adapter; Responses and Azure OpenAI routes are rejected before reset or persistence. OpenClaw marks common vision model IDs (GPT-4o/4.1/5.x, Claude 3/4, Gemini, Qwen-VL, LLaVA, Pixtral, and similar) as image-capable automatically. Pass `--custom-image-input` for unknown custom vision IDs, or `--custom-text-input` to force text-only metadata. Use `--custom-compatibility openai-responses` for OpenAI-compatible endpoints that support `/v1/responses` but not `/v1/chat/completions`; valid values are `openai` (default), `openai-responses`, `anthropic`.
+
+For `openai` and `openai-responses`, omit `--custom-model-id` to discover models from the base URL's `/models` endpoint (for example, `/v1/models`). Onboarding saves all discovered models and uses the first as the default. An explicit `--custom-model-id` skips discovery and configures that model. Discovery sends the supplied API key and times out after five seconds. If the endpoint is unavailable, returns invalid data, or lists no models, rerun with `--custom-model-id`. Anthropic-compatible setup always requires that flag.
+
+When combining discovery with `--reset`, a credential stored only in the configuration being reset cannot be reused. Supply the key for the new setup through `--custom-api-key` or `CUSTOM_API_KEY`, or rerun without `--reset`. Onboarding rejects the request before resetting if the discovered provider would lose its credential.
 
 LM Studio also has a provider-specific key flag:
 
@@ -359,7 +408,7 @@ openclaw onboard --non-interactive --accept-risk --skip-health \
   --custom-model-id "qwen3.5:27b"
 ```
 
-`--custom-base-url` defaults to `http://127.0.0.1:11434`. `--custom-model-id` is optional; if omitted, onboarding uses Ollama's suggested defaults. Cloud model IDs such as `kimi-k2.5:cloud` also work here.
+`--custom-base-url` defaults to `http://127.0.0.1:11434`. `--custom-model-id` is optional; if omitted, onboarding uses Ollama's suggested defaults. Cloud model IDs such as `kimi-k2.6:cloud` also work here.
 
 Non-interactive llama.cpp against an existing `llama-server`:
 
@@ -427,7 +476,7 @@ openclaw onboard --non-interactive --accept-risk --skip-health \
 ### Z.AI endpoint choices
 
 <Note>
-`--auth-choice zai-api-key` auto-detects the best Z.AI endpoint and model for your key: Coding Plan endpoints prefer `zai/glm-5.3`, falling back to `glm-5.1` and then `glm-4.7` when the key does not expose them; general API endpoints use the Z.AI provider default, `zai/glm-5.2`. To force a Coding Plan endpoint, pick `zai-coding-global` or `zai-coding-cn` directly.
+`--auth-choice zai-api-key` auto-detects the best Z.AI endpoint and model for your key. Coding Plan endpoints prefer `zai/glm-5.4` and fall back to `glm-5.1` and then `glm-4.7` based on availability. General API endpoints use the Z.AI provider default, `zai/glm-5.2`. To force a Coding Plan endpoint, pick `zai-coding-global` or `zai-coding-cn` directly.
 </Note>
 
 ```bash
@@ -475,7 +524,7 @@ Token-based model auth (used with `--auth-choice token`):
 
 Cloudflare AI Gateway: `--cloudflare-ai-gateway-account-id <id>`, `--cloudflare-ai-gateway-gateway-id <id>`.
 
-Daemon install control: `--no-install-daemon` / `--skip-daemon` (aliases; skip gateway service install), `--daemon-runtime <node|bun>` (default: `node`). Bun 1.4+ with WAL-reset-safe `node:sqlite` is an explicit opt-in; Node remains recommended.
+Daemon install control: `--no-install-daemon` / `--skip-daemon` (aliases; skip gateway service install), `--daemon-runtime <node|bun>` (default: `node`). Bun 1.4.4+ with WAL-reset-safe `node:sqlite` is an explicit opt-in; Node remains recommended.
 
 Skills: `--node-manager <npm|pnpm|bun>` (default `npm`), `--skip-skills`.
 

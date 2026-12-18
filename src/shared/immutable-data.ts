@@ -1,6 +1,16 @@
 import { isProxy } from "node:util/types";
+import { isOwnedTranscriptPayload } from "./transcript-payload-ownership.js";
 
-const deeplyFrozenPlainData = new WeakSet<object>();
+const MAX_FROZEN_PLAIN_DATA_ADMISSIONS = 256 * 1024;
+let deeplyFrozenPlainData = new WeakSet<object>();
+let frozenPlainDataAdmissions = 0;
+
+function boundFrozenPlainData(root: object): void {
+  if (frozenPlainDataAdmissions > MAX_FROZEN_PLAIN_DATA_ADMISSIONS) {
+    deeplyFrozenPlainData = new WeakSet([root]);
+    frozenPlainDataAdmissions = 1;
+  }
+}
 
 function isPlainDataObject(value: object): boolean {
   if (isProxy(value)) {
@@ -21,12 +31,15 @@ function inspectPlainData(value: unknown, freeze: boolean, requireFrozen = true)
   if (deeplyFrozenPlainData.has(value)) {
     return true;
   }
+  if (!freeze && requireFrozen && (isProxy(value) || !Object.isFrozen(value))) {
+    return false;
+  }
   let plain = true;
   const inspected = new Set<object>();
   const pending = [value];
   while (pending.length) {
     const candidate = pending.pop()!;
-    if (inspected.has(candidate) || deeplyFrozenPlainData.has(candidate)) {
+    if (inspected.has(candidate)) {
       continue;
     }
     if (!isPlainDataObject(candidate)) {
@@ -40,54 +53,103 @@ function inspectPlainData(value: unknown, freeze: boolean, requireFrozen = true)
       return false;
     }
     inspected.add(candidate);
-    // Direct members disprove the container before queued child graphs are inspected.
     for (const key of Reflect.ownKeys(candidate)) {
       const descriptor = Object.getOwnPropertyDescriptor(candidate, key)!;
-      if (!("value" in descriptor) || typeof descriptor.value === "function") {
+      const member: unknown = descriptor.value;
+      if (!("value" in descriptor) || typeof member === "function") {
         if (!freeze) {
           return false;
         }
         plain = false;
         continue;
       }
-      if (
-        descriptor.value &&
-        typeof descriptor.value === "object" &&
-        !deeplyFrozenPlainData.has(descriptor.value)
-      ) {
-        pending.push(descriptor.value);
+      if (member && typeof member === "object" && !deeplyFrozenPlainData.has(member)) {
+        pending.push(member);
       }
     }
     if (freeze) {
       Object.freeze(candidate);
     }
   }
-  // A cycle is proven only when every reachable member passes, not on a back edge.
   if (plain && (freeze || requireFrozen)) {
-    if (freeze) {
-      // Freezing publishes a root; admission can memoize descendants when they are consumed.
-      deeplyFrozenPlainData.add(value);
-    } else {
-      for (const candidate of inspected) {
-        deeplyFrozenPlainData.add(candidate);
-      }
+    for (const candidate of inspected) {
+      deeplyFrozenPlainData.add(candidate);
     }
+    frozenPlainDataAdmissions += inspected.size;
+    boundFrozenPlainData(value);
   }
   return plain;
 }
 
-/** Inspect mutable plain graphs without caching them or reading accessors. */
 export function isPlainData(value: unknown): boolean {
   return inspectPlainData(value, false, false);
 }
 
-/** Immutable graphs keep their classification for exactly as long as their objects live. */
 export function isDeeplyFrozenPlainData(value: unknown): boolean {
   return inspectPlainData(value, false);
 }
 
-/** Freeze an owner's cloned JSON snapshot without executing opaque members. */
 export function freezeJsonSnapshot<T>(value: T): T {
   inspectPlainData(value, true);
   return value;
+}
+
+export function freezeTrustedJsonSnapshot<T>(value: T): T {
+  return freezeTrustedJson(value, false);
+}
+
+export function freezeTrustedTranscriptJsonTree<T>(value: T): T {
+  return freezeTrustedJson(value, true);
+}
+
+function freezeTrustedJson<T>(value: T, transcriptTree: boolean): T {
+  const known = (candidate: object) =>
+    deeplyFrozenPlainData.has(candidate) || (transcriptTree && isOwnedTranscriptPayload(candidate));
+  if (!value || typeof value !== "object" || known(value)) {
+    return value;
+  }
+  const pending: object[] = [value];
+  if (!transcriptTree) {
+    deeplyFrozenPlainData.add(value);
+  }
+  while (pending.length) {
+    const candidate = pending.pop()!;
+    Object.freeze(candidate);
+    if (!transcriptTree) {
+      frozenPlainDataAdmissions++;
+    }
+    for (const key in candidate) {
+      const child: unknown = Reflect.get(candidate, key);
+      if (child && typeof child === "object" && !known(child)) {
+        if (!transcriptTree) {
+          deeplyFrozenPlainData.add(child);
+        }
+        pending.push(child);
+      }
+    }
+  }
+  if (!transcriptTree) {
+    boundFrozenPlainData(value);
+  }
+  return value;
+}
+
+export function memoizeFrozenPlainDataProjection<T extends object, R>(
+  project: (source: T) => R,
+): (source: T) => R {
+  const projections = new WeakMap<T, R>();
+  return (source) => {
+    if (projections.has(source)) {
+      return projections.get(source)!;
+    }
+    if (!isOwnedTranscriptPayload(source) && !isDeeplyFrozenPlainData(source)) {
+      return project(source);
+    }
+    const projected = project(source);
+    if (projected && typeof projected === "object" && !isOwnedTranscriptPayload(projected)) {
+      freezeJsonSnapshot(projected);
+    }
+    projections.set(source, projected);
+    return projected;
+  };
 }

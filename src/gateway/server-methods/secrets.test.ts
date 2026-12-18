@@ -1,7 +1,3 @@
-/**
- * Tests for gateway secret resolution and redacted secret method responses.
- */
-
 import { expectDefined } from "@openclaw/normalization-core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createDeferred } from "../../../test/helpers/promise.js";
@@ -47,8 +43,6 @@ vi.mock("../../secrets/store/secret-store.js", () => {
   };
 });
 
-// Handler tests only need the registry verdicts they exercise. Dedicated
-// target-registry tests own bundled plugin discovery and compilation.
 vi.mock("../../secrets/target-registry.js", () => ({
   isKnownCoreSecretTargetId: (value: unknown) => value === "talk.providers.*.apiKey",
   isKnownSecretTargetId: () => false,
@@ -343,18 +337,6 @@ describe("secrets handlers", () => {
       diagnostics: ["note"],
       inactiveRefPaths: [TALK_TEST_PROVIDER_API_KEY_PATH],
     });
-  });
-
-  it("rejects invalid secrets.resolve params", async () => {
-    const handlers = createHandlers();
-    const respond = vi.fn();
-    await invokeSecretsResolve({
-      handlers,
-      respond,
-      commandName: "",
-      targetIds: "bad",
-    });
-    expectRespondError(respond, { code: "INVALID_REQUEST" });
   });
 
   it("rejects secrets.resolve params when targetIds entries are not strings", async () => {

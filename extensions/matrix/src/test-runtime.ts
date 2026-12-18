@@ -1,4 +1,3 @@
-// Matrix plugin module implements test runtime behavior.
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -16,6 +15,7 @@ import {
   createPluginBlobStoreForTests,
   resetPluginBlobStoreForTests,
   createPluginStateKeyedStoreForTests,
+  createPluginStateKeyedStoreV2ForTests,
   createPluginStateSyncKeyedStoreForTests,
   resetPluginStateStoreForTests,
 } from "openclaw/plugin-sdk/plugin-state-test-runtime";
@@ -101,6 +101,9 @@ function createMatrixRuntimeMediaMock(
       path: "/tmp/test-media.jpg",
       contentType: "image/jpeg",
     }) as NonNullable<PluginRuntime["channel"]>["media"]["saveMediaBuffer"],
+    deleteMediaBuffer: vi
+      .fn<NonNullable<PluginRuntime["channel"]>["media"]["deleteMediaBuffer"]>()
+      .mockResolvedValue(),
     ...overrides,
   };
 }
@@ -154,13 +157,12 @@ export function installMatrixTestRuntime(options: MatrixTestRuntimeOptions = {})
       openKeyedStoreV2: <T>(
         storeOptions: OpenAsyncKeyedStoreOptions,
         authority?: Parameters<PluginRuntime["state"]["openKeyedStoreV2"]>[1],
-      ) => {
-        const store = createPluginStateKeyedStoreForTests<T>("matrix", {
-          ...storeOptions,
-          env: resolvePluginStateEnv(storeOptions),
-        });
-        return authority ? store.withCurrent(authority) : store;
-      },
+      ) =>
+        createPluginStateKeyedStoreV2ForTests<T>(
+          "matrix",
+          { ...storeOptions, env: resolvePluginStateEnv(storeOptions) },
+          authority ?? { assertCurrent() {} },
+        ),
       openSyncKeyedStore: (<T>(storeOptions: OpenKeyedStoreOptions) =>
         createPluginStateSyncKeyedStoreForTests<T>("matrix", {
           ...storeOptions,
@@ -183,6 +185,7 @@ export function installMatrixMonitorTestRuntime(
   installMatrixTestRuntime({
     cfg: options.cfg,
     stateDir: options.stateDir,
+    logging: {},
     channel: {
       inbound: createPluginRuntimeMock().channel.inbound,
       mentions: {

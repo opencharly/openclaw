@@ -1,7 +1,12 @@
 export * from "./error-details.js";
+export {
+  validateDiagnosticsCpuProfileParams,
+  type DiagnosticsCpuProfileParams,
+} from "./schema/diagnostics.js";
 export * from "./node-permissions.js";
 export * from "./github-publication-api.js";
 export * from "./session-agent-status.js";
+export * from "./session-row-deltas.js";
 export type {
   ModelCatalogScope,
   ModelCatalogTarget,
@@ -46,6 +51,7 @@ export {
   type SessionToolOverrides,
 } from "./schema/sessions-row.js";
 export * from "./schema/session-classification.js";
+export * from "./schema/native-subagents.js";
 export * from "./schema/session-participant.js";
 export {
   SessionOwnerSessionCountSchema,
@@ -75,6 +81,7 @@ export type * from "./public-session-catalog.js";
 export * from "./validator-registry.js";
 export type {
   SecretStoreEntry,
+  SecretsStoreAllowedHostsParams,
   SecretsStoreDeleteParams,
   SecretsStoreListResult,
   SecretsStoreMutationResult,
@@ -93,3 +100,9 @@ export type { GatewayCoreRequestParams } from "./core-request-params.js";
 export type { SessionsPatchResult } from "./sessions-patch-result.js";
 
 export * from "./schema/session-processes.js";
+export type {
+  DoctorMemoryStatusPayload,
+  DoctorMemoryEmbeddingRuntimePayload,
+  DoctorMemoryDreamingConfig,
+  DoctorMemoryDreamingPayload,
+} from "./doctor-memory.js";

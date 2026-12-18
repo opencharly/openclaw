@@ -1,5 +1,5 @@
 import { t } from "../../i18n/index.ts";
-import { registerNewSessionSetupEnglish } from "../../i18n/locales/en-new-session-setup.ts";
+import { registerNewSessionRuntimeEnglish } from "../../i18n/locales/en-new-session-runtime.ts";
 import { chatQueueOrderKey } from "../../lib/chat/chat-queue-order.ts";
 import type { ChatQueueItem } from "../../lib/chat/chat-types.ts";
 import { resolveCurrentUserIdentity } from "../../lib/chat/current-user-identity.ts";
@@ -21,7 +21,7 @@ import {
   retireOutboxPayload,
 } from "./outbox-payloads.ts";
 
-registerNewSessionSetupEnglish();
+registerNewSessionRuntimeEnglish();
 
 const stagedTransfers = new WeakMap<
   CreationComposerTransfer,
@@ -56,7 +56,6 @@ export function admitCreatedComposerQueue(
   return admission;
 }
 
-/** Called only after a created destination claims the draft's one-shot handoff. */
 async function performCreatedComposerAdmission(
   host: ChatHost,
   transfer: CreationComposerTransfer,
@@ -90,8 +89,6 @@ async function performCreatedComposerAdmission(
   if (stagedOwner && stagedOwner.owner !== owner) {
     return false;
   }
-  // Install the entire ordered batch before the first asynchronous payload write.
-  // Held rows are never drainable, including a reload halfway through transfer.
   if (!stagedOwner) {
     let unsubscribe = () => {};
     owner.admissions.hold(
@@ -102,7 +99,6 @@ async function performCreatedComposerAdmission(
         transfer.complete();
       },
     );
-    // Revocation retires the transient barrier, not another account’s stored input.
     unsubscribe = transfer.onInvalidate(() => {
       for (const input of transfer.inputs) {
         owner.admissions.release(input.id);
@@ -133,14 +129,7 @@ async function performCreatedComposerAdmission(
       ),
     );
     stagedTransfers.set(transfer, { owner, host });
-  } else if (stagedOwner.host !== host) {
-    for (const input of transfer.inputs) {
-      const retained = owner.locate(stagedOwner.host, input.id);
-      if (retained && !retained.durable) {
-        owner.keep(host, retained.scope, retained.item, true);
-        owner.change(stagedOwner.host, input.id);
-      }
-    }
+  } else {
     stagedOwner.host = host;
   }
   const staged = transfer.inputs.flatMap((input) => {
@@ -199,7 +188,6 @@ async function performCreatedComposerAdmission(
     return false;
   }
   if (failure) {
-    // Never auto-send a later follower past an input that could not enter the outbox.
     setChatError(host, failure);
   } else if (!transfer.initialRejected) {
     const updates = admitted
@@ -215,10 +203,8 @@ async function performCreatedComposerAdmission(
     if (updates.length && !owner.update(host, updates)) {
       setChatError(host, t("newSession.followUpsAdmissionFailed"));
     } else {
-      // The normal history/run/placement gates, not create's reply, decide delivery readiness.
       void resumeStoredChatOutboxes(host);
     }
   }
-  host.requestUpdate?.();
   return true;
 }

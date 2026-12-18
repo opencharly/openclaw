@@ -1,6 +1,9 @@
 import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
+import {
+  captureSessionActorStorageOwner,
+  readCapturedSessionActorEntry,
+} from "../../config/sessions/session-actor-storage-binding.js";
 import { readSessionEntryReadOnlyInWorker } from "../../config/sessions/session-entry-read-runtime.js";
-import { captureIncognitoSessionSource } from "../../config/sessions/session-incognito-binding.js";
 import type { SessionEntry } from "../../config/sessions/types.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { warnPluginSdkDeprecation } from "../../plugins/sdk-deprecation.js";
@@ -9,6 +12,8 @@ import { resolveSessionAgentIdsStrict } from "../agent-scope.js";
 import { AgentHarnessPreflightError } from "./errors.js";
 import { getRegisteredAgentHarness } from "./registry.js";
 import type { AgentHarnessSessionRuntimeOwnership } from "./types.js";
+
+export class SessionRuntimeOwnershipChanged extends AgentHarnessPreflightError {}
 
 type SessionRuntimeOwnershipReadParams = {
   config?: OpenClawConfig;
@@ -26,7 +31,6 @@ type SessionRuntimeOwnershipReadParams = {
     >
   >;
   assertCurrent?: () => void;
-  /** Caller retains the fresh row through the ownership invocation. */
   readPreparedPreviousSessionId?: () => string | undefined;
 };
 
@@ -43,21 +47,21 @@ function captureSessionRuntimeOwnershipRead(params: SessionRuntimeOwnershipReadP
   }
   const { agentId, sessionKey, storePath } = params;
   const privateSource = sessionKey
-    ? captureIncognitoSessionSource({ agentId, sessionKey, storePath })
+    ? captureSessionActorStorageOwner(
+        { agentId, sessionKey, storePath },
+        {
+          assertCurrent() {
+            params.assertCurrent?.();
+          },
+          authorize() {},
+        },
+      )
     : undefined;
-  const claim =
-    privateSource && !("kind" in privateSource)
-      ? privateSource.actor.sessions.captureCurrent(sessionKey!)
-      : undefined;
   let active = true;
   const assertCurrent = () => {
     if (active) {
       params.assertCurrent?.();
-      privateSource?.admissionSignal?.throwIfAborted();
-      if (privateSource && "kind" in privateSource) {
-        privateSource.assertCurrent();
-      }
-      claim?.assertCurrent();
+      privateSource?.owner?.assertCurrent();
     }
     if (
       !active ||
@@ -65,7 +69,7 @@ function captureSessionRuntimeOwnershipRead(params: SessionRuntimeOwnershipReadP
       entry?.sessionId !== sessionId ||
       resolveSessionPinnedHarnessId(entry) !== harnessId
     ) {
-      throw new AgentHarnessPreflightError(
+      throw new SessionRuntimeOwnershipChanged(
         "Native session ownership changed while reading its runtime. Reattach the original native session before retrying.",
       );
     }
@@ -83,11 +87,24 @@ function captureSessionRuntimeOwnershipRead(params: SessionRuntimeOwnershipReadP
       storePath: params.storePath,
       assertCurrent,
     },
+    readPreviousSessionId: () => {
+      assertCurrent();
+      if (params.readPreparedPreviousSessionId) {
+        const previousSessionId = params.readPreparedPreviousSessionId();
+        assertCurrent();
+        return previousSessionId;
+      }
+      if (privateSource) {
+        const key = sessionKey?.trim();
+        const current = !key ? undefined : readCapturedSessionActorEntry(privateSource, key);
+        assertCurrent();
+        return current?.sessionId === sessionId ? current.previousSessionId : undefined;
+      }
+      return entry?.previousSessionId;
+    },
     finish(ownership: AgentHarnessSessionRuntimeOwnership | undefined) {
       assertCurrent();
-      return ownership
-        ? { ...ownership, ...(ownership.modelRef ? { modelRef: { ...ownership.modelRef } } : {}) }
-        : undefined;
+      return ownership;
     },
     close() {
       active = false;
@@ -113,7 +130,6 @@ function previousSessionReadScope(params: SessionRuntimeOwnershipReadParams) {
   };
 }
 
-/** Retained native adapter for final authority checks and the released synchronous hook. */
 export function readSessionRuntimeOwnership(
   params: SessionRuntimeOwnershipReadParams,
 ): AgentHarnessSessionRuntimeOwnership | undefined {
@@ -121,7 +137,7 @@ export function readSessionRuntimeOwnership(
   if (!read) {
     return undefined;
   }
-  const { harness, sessionId, privateSource, assertCurrent } = read;
+  const { harness, assertCurrent } = read;
   try {
     assertCurrent();
     if (harness.resolveSessionRuntimeOwnership) {
@@ -137,25 +153,7 @@ export function readSessionRuntimeOwnership(
     return read.finish(
       harness.resolveSessionRuntimeOwnership?.({
         ...read.input,
-        readPreviousSessionId: () => {
-          assertCurrent();
-          if (params.readPreparedPreviousSessionId) {
-            const previousSessionId = params.readPreparedPreviousSessionId();
-            assertCurrent();
-            return previousSessionId;
-          }
-          if (privateSource) {
-            const key = params.sessionKey?.trim();
-            const current =
-              !key || "kind" in privateSource
-                ? undefined
-                : privateSource.actor.sessions.readSharing(key)?.entry;
-            assertCurrent();
-            return current?.sessionId === sessionId ? current.previousSessionId : undefined;
-          }
-          // The synchronous compatibility hook consumes the row its caller already prepared.
-          return params.sessionEntry?.previousSessionId;
-        },
+        readPreviousSessionId: read.readPreviousSessionId,
         assertCurrent,
       }),
     );
@@ -164,7 +162,6 @@ export function readSessionRuntimeOwnership(
   }
 }
 
-/** Prefer the worker-owned contract; the released synchronous hook is a selected legacy adapter. */
 export async function readSessionRuntimeOwnershipAsync(
   params: SessionRuntimeOwnershipReadParams,
 ): Promise<AgentHarnessSessionRuntimeOwnership | undefined> {
@@ -185,19 +182,8 @@ export async function readSessionRuntimeOwnershipAsync(
       version: 2,
       readPreviousSessionId: async () => {
         assertCurrent();
-        if (params.readPreparedPreviousSessionId) {
-          const previousSessionId = params.readPreparedPreviousSessionId();
-          assertCurrent();
-          return previousSessionId;
-        }
-        if (privateSource) {
-          const key = params.sessionKey?.trim();
-          const current =
-            !key || "kind" in privateSource
-              ? undefined
-              : privateSource.actor.sessions.readSharing(key)?.entry;
-          assertCurrent();
-          return current?.sessionId === sessionId ? current.previousSessionId : undefined;
+        if (params.readPreparedPreviousSessionId || privateSource) {
+          return read.readPreviousSessionId();
         }
         const scope = previousSessionReadScope(params);
         const current = scope

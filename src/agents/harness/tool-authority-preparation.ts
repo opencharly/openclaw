@@ -2,19 +2,19 @@ import {
   bindMessageInjectionAdmission,
   createLegacyMessageInjectionAuthority,
 } from "../../auto-reply/reply/message-injection-authority.js";
+import { withSessionEntriesFromStoresInWorker } from "../../config/sessions/session-entry-read-runtime.js";
+import { warnPluginSdkDeprecation } from "../../plugins/sdk-deprecation.js";
 import type {
   ReplyBackendHandle,
   ReplyBackendMessageInjection,
   ReplyBackendMessageInjectionV2,
   ReplyToolAuthorityPreparation,
-} from "../../auto-reply/reply/reply-run-registry.contracts.js";
-import { withSessionEntriesFromStoresInWorker } from "../../config/sessions/session-entry-read-runtime.js";
+} from "../../sessions/session-controller.contracts.js";
 import {
   capturePreparedToolAuthorityReads,
   type PreparedToolAuthorityRead,
 } from "./host-private-capabilities.js";
 
-/** Keep receipt reads out of the compatibility guards shared with question grants. */
 export function assertLegacyPreparedToolAuthority(
   preparation: ReplyToolAuthorityPreparation,
   reads: readonly PreparedToolAuthorityRead[],
@@ -27,7 +27,6 @@ export function assertLegacyPreparedToolAuthority(
   preparation.assertCurrent();
 }
 
-/** Capture while the caller holds FIFO custody; check again at the legacy sink invocation. */
 export function createLegacyToolAuthorityQueuePreflight(
   preparation: ReplyToolAuthorityPreparation,
 ) {
@@ -58,12 +57,24 @@ export function bindMessageInjectionV2(
   const assertFinalCurrent = legacy
     ? createLegacyMessageInjectionAuthority(assertCurrent, legacy.assertQueueCurrent)
     : assertCurrent;
+  const resolveOptions = (options: Parameters<typeof guarded.queueMessage>[1]) => {
+    const context = options?.currentInboundContext;
+    return context?.consumeForSubmission && !guarded.supportsDeferredContext
+      ? { ...options, currentInboundContext: context.consumeForSubmission() }
+      : options;
+  };
   return {
     prepareQueueMessage: legacy?.prepareQueueMessage,
-    queueMessage: (text, options) => {
+    queueMessage: (text, input) => {
+      const options = resolveOptions(input);
       if (getPreparation && guarded.queueMessageAsync) {
         return guarded.queueMessageAsync(text, options, getPreparation(), authorityKind);
       }
+      warnPluginSdkDeprecation({
+        family: "reply-tool-authority-sync-preparation",
+        method: "ReplyBackendMessageInjectionV2.queueMessage",
+        replacement: "queueMessageAsync with awaited authority preparation",
+      });
       legacy?.assertQueueCurrent();
       return guarded.queueMessage(text, options, assertFinalCurrent, authorityKind);
     },
@@ -72,34 +83,48 @@ export function bindMessageInjectionV2(
         ? (text, options) =>
             guarded.claimPendingUserInputAnswerAsync!(
               text,
-              options,
+              resolveOptions(options),
               getPreparation(),
               authorityKind,
             )
         : guarded.claimPendingUserInputAnswer
-          ? (text, options) =>
-              guarded.claimPendingUserInputAnswer!(text, options, assertCurrent, authorityKind)
+          ? (text, options) => {
+              warnPluginSdkDeprecation({
+                family: "reply-tool-authority-sync-preparation",
+                method: "ReplyBackendMessageInjectionV2.claimPendingUserInputAnswer",
+                replacement: "claimPendingUserInputAnswerAsync with awaited authority preparation",
+              });
+              return guarded.claimPendingUserInputAnswer!(
+                text,
+                resolveOptions(options),
+                assertCurrent,
+                authorityKind,
+              );
+            }
           : undefined,
     cancelPendingUserInput:
       getPreparation && guarded.cancelPendingUserInputAsync
         ? (resolvedBy) =>
             guarded.cancelPendingUserInputAsync!(resolvedBy, getPreparation(), authorityKind)
         : guarded.cancelPendingUserInput
-          ? (resolvedBy) =>
-              guarded.cancelPendingUserInput!(resolvedBy, assertCurrent, authorityKind)
+          ? (resolvedBy) => {
+              warnPluginSdkDeprecation({
+                family: "reply-tool-authority-sync-preparation",
+                method: "ReplyBackendMessageInjectionV2.cancelPendingUserInput",
+                replacement: "cancelPendingUserInputAsync with awaited authority preparation",
+              });
+              return guarded.cancelPendingUserInput!(resolvedBy, assertCurrent, authorityKind);
+            }
           : undefined,
   };
 }
 
-/** Bind the complete preparation to its synchronous effect, including reads added by wrappers. */
 export function bindPreparedToolAuthority<T extends ReplyToolAuthorityPreparation>(
   preparation: T,
 ): T {
   bindMessageInjectionAdmission(preparation.prepareCurrent, async (consume) => {
     const captured = await capturePreparedToolAuthorityReads(preparation);
     if (captured.assertCompatibility) {
-      // An incomplete reader contract keeps its full synchronous compatibility
-      // boundary outside worker admission, where legacy SQL remains valid.
       assertLegacyPreparedToolAuthority(preparation, captured.reads);
       return consume();
     }

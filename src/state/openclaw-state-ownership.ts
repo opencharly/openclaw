@@ -1,14 +1,13 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
-import type { DatabaseSync } from "node:sqlite";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import {
   assertStateDatabaseAccessAllowed,
-  getStateDatabaseSchemaLease,
   GatewayStateOwnerContentionError,
 } from "../infra/gateway-state-owner.js";
 import { isGatewayExternallySupervised } from "../infra/gateway-supervision.js";
 import { openNodeSqliteDatabase } from "../infra/node-sqlite.js";
+import { isPostgresSqlConnection, type EngineConnection } from "../infra/sql-connection.js";
 import {
   getSqliteDatabaseAdmission,
   publishSqliteDatabaseAdmission,
@@ -16,37 +15,29 @@ import {
 } from "../infra/sqlite-database-admission.js";
 import { isSqliteLockError, withSqliteNativeOpen } from "../infra/sqlite-error-diagnostics.js";
 import {
-  hasOrphanedSqliteSidecars,
-  quarantineOrphanedSqliteSidecars,
-} from "../infra/sqlite-files.js";
-import {
   OpenClawStateExternalOwnershipError,
   OpenClawStateOwnershipMetadataError,
+  runWithSqliteCleanup,
 } from "../infra/sqlite-lifecycle-errors.js";
-import { deferSqliteSnapshotCleanupAfterRead } from "../infra/sqlite-readonly-location-cleanup.js";
 import {
   prepareSqliteReadOnlyLocationSyncInProcess,
   readSourceJournalMode,
   readSourceSidecars,
 } from "../infra/sqlite-readonly-location.js";
-import {
-  prepareSqliteReadOnlyLocation,
-  prepareSqliteReadOnlyLocationSync,
-} from "../infra/sqlite-snapshot-source.js";
+import { readSqliteSchemaCookie } from "../infra/sqlite-schema-contract.js";
+import { prepareSqliteReadOnlyLocationSync } from "../infra/sqlite-snapshot-source.js";
 import { withSqliteSourceReadDatabase } from "../infra/sqlite-source-handle.js";
-import { runSqliteDeferredTransactionSync } from "../infra/sqlite-transaction.js";
+import { runSqliteReadSnapshotSync } from "../infra/sqlite-transaction.js";
 import {
   StateSchemaMutationConflictError,
   withStateDatabaseSchemaMaintenance,
 } from "../infra/state-database-maintenance.js";
-import { getOpenClawDatabaseMaintenanceScope } from "./openclaw-state-db-async-lifecycle.js";
 import {
   OPENCLAW_SQLITE_BUSY_TIMEOUT_MS,
   type OpenClawStateSchemaReadAdmission,
 } from "./openclaw-state-db-contract.js";
 import { tableExists } from "./openclaw-state-db-schema-helpers.js";
 import { normalizeOpenClawStateSchemaReadError } from "./openclaw-state-db-schema-migration-required.js";
-import { inspectOpenClawStateOwnershipWithWorker } from "./openclaw-state-ownership-worker.js";
 
 export const STATE_SUPERVISION_KEY = "gateway.supervision";
 const MAX_OWNERSHIP_TIMESTAMP_MS = 8_640_000_000_000_000;
@@ -83,9 +74,8 @@ const ownershipAdmission: SqliteDatabaseAdmissionKey<OpenClawExternalStateOwners
   },
 };
 
-/** The ownership writer publishes at its outer commit; lease loss remains a live authority check. */
 export function publishOpenClawStateOwnership(
-  database: DatabaseSync,
+  database: EngineConnection,
   ownership: OpenClawExternalStateOwnership,
 ): void {
   publishSqliteDatabaseAdmission(database, ownershipAdmission, { ...ownership });
@@ -109,7 +99,7 @@ export function normalizeOpenClawStateManagerId(managerId: string): string {
   return normalized;
 }
 
-function parseExternalOwnership(
+export function parseExternalOwnership(
   valueJson: string,
   databasePath: string,
 ): OpenClawExternalStateOwnership {
@@ -147,9 +137,8 @@ function parseExternalOwnership(
   };
 }
 
-/** Inspect the reserved ownership row without entering the shared-state lifecycle. */
 export function inspectOpenClawStateOwnershipFromDatabase(
-  database: DatabaseSync,
+  database: EngineConnection,
   databasePath: string,
   configMachineStateTableReady = false,
 ): OpenClawExternalStateOwnership | null {
@@ -157,10 +146,10 @@ export function inspectOpenClawStateOwnershipFromDatabase(
     if (!configMachineStateTableReady && !tableExists(database, "config_machine_state")) {
       return null;
     }
-    // Raw admission must not mistake a damaged ownership index for an unclaimed store.
-    const ownershipSql = configMachineStateTableReady
-      ? "SELECT value_json FROM config_machine_state WHERE state_key = ? LIMIT 1"
-      : "SELECT value_json FROM config_machine_state NOT INDEXED WHERE state_key = ? LIMIT 1";
+    const ownershipSql =
+      configMachineStateTableReady || isPostgresSqlConnection(database)
+        ? "SELECT value_json FROM config_machine_state WHERE state_key = ? LIMIT 1"
+        : "SELECT value_json FROM config_machine_state NOT INDEXED WHERE state_key = ? LIMIT 1";
     const row = database.prepare(ownershipSql).get(STATE_SUPERVISION_KEY) as
       | { value_json?: unknown }
       | undefined;
@@ -176,7 +165,7 @@ export function inspectOpenClawStateOwnershipFromDatabase(
   }
 }
 
-function inspectOwnershipThroughConnection(
+export function inspectOwnershipThroughConnection(
   location: string,
   databasePath: string,
   openStateSchemaReadAdmission?: OpenClawStateSchemaReadAdmission,
@@ -188,7 +177,9 @@ function inspectOwnershipThroughConnection(
     database.exec(
       `PRAGMA busy_timeout = ${OPENCLAW_SQLITE_BUSY_TIMEOUT_MS}; PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;`,
     );
-    return inspectOpenClawStateOwnershipFromDatabase(database, databasePath);
+    return runSqliteReadSnapshotSync(database, () =>
+      inspectOpenClawStateOwnershipFromDatabase(database, databasePath),
+    );
   } finally {
     try {
       closeAdmission?.();
@@ -198,7 +189,6 @@ function inspectOwnershipThroughConnection(
   }
 }
 
-/** Inspect one resolved state database path without mutating its state tree. */
 export function inspectOpenClawStateOwnershipAtPath(
   databasePath: string,
 ): OpenClawExternalStateOwnership | null {
@@ -214,7 +204,6 @@ export function inspectOpenClawStateOwnershipAtPath(
   }
 }
 
-/** Runs only in an isolated child: closing a source must not release a live writer's locks. */
 export function inspectOpenClawStateOwnershipInProcess(
   databasePath: string,
 ): OpenClawExternalStateOwnership | null {
@@ -229,14 +218,13 @@ export function inspectOpenClawStateOwnershipInProcess(
       database.exec(
         `PRAGMA busy_timeout = ${OPENCLAW_SQLITE_BUSY_TIMEOUT_MS}; PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;`,
       );
-      return runSqliteDeferredTransactionSync(
+      return runSqliteReadSnapshotSync(
         database,
         () => inspectOpenClawStateOwnershipFromDatabase(database, databasePath),
         { operationLabel: "state.ownership.inspect" },
       );
     });
   }
-  // Incomplete and recovery-required families retain private artifact-preserving inspection.
   const prepared = prepareSqliteReadOnlyLocationSyncInProcess(databasePath);
   try {
     return inspectOwnershipThroughConnection(prepared.location, databasePath);
@@ -245,7 +233,7 @@ export function inspectOpenClawStateOwnershipInProcess(
   }
 }
 
-function assertOwnershipAllowsWrite(
+export function assertOwnershipAllowsWrite(
   status: OpenClawExternalStateOwnership | null,
   databasePath: string,
   env: NodeJS.ProcessEnv,
@@ -255,83 +243,11 @@ function assertOwnershipAllowsWrite(
   }
 }
 
-/** Check write admission; callers may defer orphan-sidecar recovery until mutation is certain. */
-export async function assertOpenClawStateWriteAllowedAtPath(options: {
-  databasePath: string;
-  env?: NodeJS.ProcessEnv;
-  recoverOrphanedSidecars?: boolean;
-  signal?: AbortSignal;
-  openStateSchemaReadAdmission?: OpenClawStateSchemaReadAdmission;
-}): Promise<void> {
-  options.signal?.throwIfAborted();
-  const databasePath = path.resolve(options.databasePath);
-  assertStateDatabaseAccessAllowed(databasePath);
-  const recoverOrphanedSidecars = options.recoverOrphanedSidecars !== false;
-  if (recoverOrphanedSidecars && hasOrphanedSqliteSidecars(databasePath)) {
-    withStateDatabaseSchemaMaintenance({ databasePath }, () =>
-      quarantineOrphanedSqliteSidecars(databasePath),
-    );
-  }
-  if (!existsSync(databasePath)) {
-    return;
-  }
-  const env = options.env ?? process.env;
-  // Offline admission belongs to this process. Its live scope/lease cannot be
-  // borrowed by a native reader child; retain the private-copy path instead.
-  if (
-    !options.openStateSchemaReadAdmission &&
-    !getOpenClawDatabaseMaintenanceScope() &&
-    !getStateDatabaseSchemaLease(databasePath)
-  ) {
-    const ownershipJson = await inspectOpenClawStateOwnershipWithWorker(
-      databasePath,
-      options.signal,
-    );
-    options.signal?.throwIfAborted();
-    assertStateDatabaseAccessAllowed(databasePath);
-    assertOwnershipAllowsWrite(
-      ownershipJson === "null" ? null : parseExternalOwnership(ownershipJson, databasePath),
-      databasePath,
-      env,
-    );
-    return;
-  }
-  const prepared = await prepareSqliteReadOnlyLocation(databasePath, {
-    preserveSourceArtifacts: true,
-    signal: options.signal,
-  });
-  let readSucceeded = false;
-  try {
-    options.signal?.throwIfAborted();
-    assertStateDatabaseAccessAllowed(databasePath);
-    assertOwnershipAllowsWrite(
-      inspectOwnershipThroughConnection(
-        prepared.location,
-        databasePath,
-        options.openStateSchemaReadAdmission,
-      ),
-      databasePath,
-      env,
-    );
-    readSucceeded = true;
-  } finally {
-    await prepared.cleanupAsync().catch((error: unknown) => {
-      if (!readSucceeded || !deferSqliteSnapshotCleanupAfterRead(error, prepared.cleanupRoot)) {
-        throw error;
-      }
-    });
-  }
-}
-
-/** Fence shared-state writes once an external manager has claimed ownership. */
 export function assertOpenClawStateWriteAllowed(options: {
-  database: DatabaseSync;
+  database: EngineConnection;
   databasePath: string;
   env?: NodeJS.ProcessEnv;
-  // Only the shared-state lifecycle owner may carry this positive schema fact.
-  // Close/reopen and replacement bootstrap a new owner before setting it again.
   schemaReady?: boolean;
-  /** Doctor and explicit repair inspect durable ownership before their mutations. */
   inspectOwnership?: true;
 }): void {
   const resolvedPath = path.resolve(options.databasePath);
@@ -354,4 +270,27 @@ export function assertOpenClawStateWriteAllowed(options: {
     }
   }
   assertOwnershipAllowsWrite(status, resolvedPath, options.env ?? process.env);
+}
+
+export function recoverOpenClawStateRollbackJournal(
+  databasePath: string,
+  privatePath: string,
+  env: NodeJS.ProcessEnv,
+  assertCurrent: () => void,
+): void {
+  withStateDatabaseSchemaMaintenance({ databasePath }, () => {
+    assertOwnershipAllowsWrite(
+      inspectOwnershipThroughConnection(privatePath, databasePath),
+      databasePath,
+      env,
+    );
+    assertCurrent();
+    assertStateDatabaseAccessAllowed(databasePath);
+    const database = openNodeSqliteDatabase(databasePath);
+    runWithSqliteCleanup(
+      { release: () => database.close() },
+      "startup rollback-journal recovery",
+      () => readSqliteSchemaCookie(database),
+    );
+  });
 }

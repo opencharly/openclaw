@@ -1,7 +1,10 @@
-import { formatCompactTokenCount } from "@openclaw/normalization-core";
+import { formatCompactTokenCount, safeParseJsonRecord } from "@openclaw/normalization-core";
 import { asFiniteNumber } from "@openclaw/normalization-core/number-coercion";
-import { asOptionalObjectRecord, isRecord } from "@openclaw/normalization-core/record-coerce";
-import { isSilentReplyText, SILENT_REPLY_TOKEN } from "../../../auto-reply/tokens.js";
+import {
+  asOptionalObjectRecord,
+  asOptionalRecord,
+  isRecord,
+} from "@openclaw/normalization-core/record-coerce";
 import {
   findTranscriptEvent,
   type SessionTranscriptRuntimeTarget,
@@ -10,11 +13,14 @@ import { findSessionTranscriptArchiveEventReadOnly } from "../../../config/sessi
 import { resolveFreshSessionTotalTokens } from "../../../config/sessions/types.js";
 import { isFastTestRuntimeEnv } from "../../../infra/env.js";
 import { formatDurationCompact } from "../../../infra/format-time/format-duration.js";
-import { isContractToolCallBlock } from "../../../shared/tool-block-contract.js";
+import { isSilentAssistantTranscriptMessage } from "../../../shared/chat-message-content.js";
+import { isContractToolCallBlock, readToolCallName } from "../../../shared/tool-block-contract.js";
 import { sleep } from "../../../utils/sleep.js";
 import { extractStoredAssistantText } from "../../tools/chat-history-text.js";
 import { resolveSubagentChildAgentId } from "../registry/subagent-child-owner-match.js";
+import { describeReadyEndedSubagentCommands } from "../registry/subagent-registry-execution-cleanup.js";
 import { subagentRuns } from "../registry/subagent-registry-memory.js";
+import type { LatestSubagentRunReadIndex } from "../registry/subagent-registry-queries.js";
 import type { SubagentRunReadRecord } from "../registry/subagent-registry-read.types.js";
 import { prepareSubagentRunsSnapshotForRunIds } from "../registry/subagent-registry-state.js";
 import type { SubagentRunRecord } from "../registry/subagent-registry.types.js";
@@ -22,8 +28,9 @@ import { isRequesterCompletionCohortCurrent } from "../registry/subagent-request
 import { recordLatestSubagentRun } from "../registry/subagent-run-generation.js";
 import type { SubagentRunOutcome } from "../subagent-run-outcome.types.js";
 import {
-  buildChildCompletionFindings,
+  prepareChildCompletionFindings,
   readSubagentRunAnnounceResultUsing,
+  readSubagentRunFinalAnswerUsing,
   SubagentAnnouncePreparationConflictError,
   type ChildCompletionRow,
   type PreparedAnnounceResult,
@@ -35,7 +42,30 @@ import {
   readSessionMessagesAsync,
   resolveSessionStorePathCore,
 } from "./subagent-announce.runtime.js";
-import { assistantCallsSessionsYield, isSessionsYieldToolResult } from "./subagent-yield-output.js";
+
+function readStructuredToolPayload(content: unknown): Record<string, unknown> | undefined {
+  const record = asOptionalRecord(content);
+  if (record) {
+    return record;
+  }
+  if (typeof content === "string") {
+    return safeParseJsonRecord(content.trim());
+  }
+  if (!Array.isArray(content)) {
+    return undefined;
+  }
+  for (const block of content) {
+    const text = asOptionalRecord(block)?.text;
+    if (typeof text !== "string") {
+      continue;
+    }
+    const parsed = safeParseJsonRecord(text.trim());
+    if (parsed) {
+      return parsed;
+    }
+  }
+  return undefined;
+}
 
 const FAST_TEST_RETRY_INTERVAL_MS = 8;
 
@@ -67,7 +97,10 @@ export function withSubagentOutcomeTiming(
   return { ...outcome, ...nextTiming };
 }
 
-function summarizeSubagentOutputHistory(messages: Array<unknown>): SubagentOutputSnapshot {
+function summarizeSubagentOutputHistory(
+  messages: Array<unknown>,
+  completedCollectorTurn = false,
+): SubagentOutputSnapshot {
   const snapshot: SubagentOutputSnapshot = {};
   let previousAssistantCalledYield = false;
   for (const message of messages) {
@@ -77,8 +110,6 @@ function summarizeSubagentOutputHistory(messages: Array<unknown>): SubagentOutpu
     }
     const { role, provenance } = record;
     if (role === "user" || (isRecord(provenance) && provenance.kind === "inter_session")) {
-      // A fresh input owns a new turn; never announce an older turn's reply
-      // when the current run fails or completes without visible output.
       snapshot.latestText = undefined;
       snapshot.latestToolCallCount = undefined;
       snapshot.waitingForContinuation = false;
@@ -86,10 +117,33 @@ function summarizeSubagentOutputHistory(messages: Array<unknown>): SubagentOutpu
       continue;
     }
     if (role === "assistant") {
-      previousAssistantCalledYield = assistantCallsSessionsYield(message);
+      previousAssistantCalledYield =
+        !Array.isArray(record) &&
+        ((Array.isArray(record.content) &&
+          record.content.some(
+            (block) =>
+              isContractToolCallBlock(block) && readToolCallName(block) === "sessions_yield",
+          )) ||
+          [record.toolCalls, record.tool_calls].some(
+            (toolCalls) =>
+              Array.isArray(toolCalls) &&
+              toolCalls.some((toolCall) => {
+                const callRecord = asOptionalRecord(toolCall);
+                return callRecord ? readToolCallName(callRecord) === "sessions_yield" : false;
+              }),
+          ));
       snapshot.waitingForContinuation = previousAssistantCalledYield;
-      if (previousAssistantCalledYield) {
+      if (completedCollectorTurn && previousAssistantCalledYield) {
+        snapshot.latestToolCallCount = undefined;
+      }
+      if (isSilentAssistantTranscriptMessage(message)) {
         snapshot.latestText = undefined;
+        continue;
+      }
+      if (previousAssistantCalledYield) {
+        snapshot.latestText = completedCollectorTurn
+          ? extractStoredAssistantText(message)?.trim() || undefined
+          : undefined;
         continue;
       }
       const toolCalls = record.toolCalls ?? record.tool_calls;
@@ -98,9 +152,6 @@ function summarizeSubagentOutputHistory(messages: Array<unknown>): SubagentOutpu
           ? record.content.filter(isContractToolCallBlock).length
           : 0) + (Array.isArray(toolCalls) ? toolCalls.length : 0);
       if (toolCallCount > 0) {
-        // Any assistant tool call proves this was an intermediate turn. Do not
-        // retain commentary from this message or an earlier assistant message
-        // as the run's final result if execution ends before the next reply.
         snapshot.latestText = undefined;
         snapshot.latestToolCallCount = (snapshot.latestToolCallCount ?? 0) + toolCallCount;
         continue;
@@ -111,8 +162,17 @@ function summarizeSubagentOutputHistory(messages: Array<unknown>): SubagentOutpu
       }
       continue;
     }
-    if (isSessionsYieldToolResult(message, previousAssistantCalledYield)) {
-      snapshot.latestText = undefined;
+    if (
+      !Array.isArray(record) &&
+      (role === "toolResult" || role === "tool") &&
+      (readToolCallName(record) === "sessions_yield" ||
+        (previousAssistantCalledYield &&
+          (asOptionalRecord(record.details)?.status === "yielded" ||
+            readStructuredToolPayload(record.content)?.status === "yielded")))
+    ) {
+      if (!completedCollectorTurn) {
+        snapshot.latestText = undefined;
+      }
       snapshot.waitingForContinuation = true;
       previousAssistantCalledYield = false;
       continue;
@@ -125,7 +185,11 @@ function summarizeSubagentOutputHistory(messages: Array<unknown>): SubagentOutpu
 export async function readSubagentOutput(
   sessionKey: string,
   outcome?: SubagentRunOutcome,
-  options?: { childAgentId?: string; sessionTarget?: SessionTranscriptRuntimeTarget },
+  options?: {
+    childAgentId?: string;
+    sessionTarget?: SessionTranscriptRuntimeTarget;
+    completedCollectorTurn?: { startedAt: number; endedAt: number };
+  },
 ): Promise<string | undefined> {
   const agentId =
     options?.sessionTarget?.agentId ??
@@ -136,13 +200,24 @@ export async function readSubagentOutput(
   if (!agentId) {
     return undefined;
   }
+  const collectorTurn = options?.completedCollectorTurn;
+  if (
+    collectorTurn &&
+    (!options.sessionTarget ||
+      !Number.isFinite(collectorTurn.startedAt) ||
+      !Number.isFinite(collectorTurn.endedAt) ||
+      collectorTurn.endedAt < collectorTurn.startedAt)
+  ) {
+    return undefined;
+  }
   let messages: unknown[] | undefined;
   if (options?.sessionTarget) {
-    messages = await readSessionMessagesAsync(options.sessionTarget, {
-      mode: "recent",
-      maxMessages: 100,
-      maxBytes: 1024 * 1024,
-    });
+    messages = await readSessionMessagesAsync(
+      options.sessionTarget,
+      collectorTurn
+        ? { mode: "full", reason: "completed collector execution result" }
+        : { mode: "recent", maxMessages: 100, maxBytes: 1024 * 1024 },
+    );
   }
   const history =
     messages === undefined
@@ -152,15 +227,26 @@ export async function readSubagentOutput(
         })
       : undefined;
   const sourceMessages = messages ?? (Array.isArray(history?.messages) ? history.messages : []);
-  const snapshot = summarizeSubagentOutputHistory(sourceMessages);
-  if (snapshot.waitingForContinuation) {
+  const executionMessages = collectorTurn
+    ? sourceMessages.filter((message) => {
+        const record = asOptionalObjectRecord(message);
+        const metadata = asOptionalObjectRecord(record?.["__openclaw"]);
+        const timestamp =
+          asFiniteNumber(metadata?.recordTimestampMs) ?? asFiniteNumber(record?.timestamp);
+        return (
+          timestamp !== undefined &&
+          timestamp >= collectorTurn.startedAt &&
+          timestamp <= collectorTurn.endedAt
+        );
+      })
+    : sourceMessages;
+  const snapshot = summarizeSubagentOutputHistory(executionMessages, collectorTurn !== undefined);
+  if (snapshot.waitingForContinuation && !collectorTurn) {
     return undefined;
   }
   if (snapshot.latestText) {
     return snapshot.latestText;
   }
-  // Tool activity is partial-progress evidence only for a timed-out run. It is
-  // not authoritative completion output when producer terminal facts are absent.
   if (outcome?.status === "timeout" && (snapshot.latestToolCallCount ?? 0) > 0) {
     return `${snapshot.latestToolCallCount} tool call(s) made without visible output.`;
   }
@@ -214,7 +300,7 @@ export async function readSubagentTimeoutProgress(
   const progress = initial?.trim()
     ? initial
     : await readLatestSubagentOutputWithRetry({ sessionKey, childAgentId, maxWaitMs, outcome });
-  return progress && !isSilentReplyText(progress, SILENT_REPLY_TOKEN) ? progress : undefined;
+  return progress;
 }
 
 export async function captureSubagentCompletionReply(
@@ -223,13 +309,17 @@ export async function captureSubagentCompletionReply(
     waitForReply?: boolean;
     outcome?: SubagentRunOutcome;
     sessionTarget?: SessionTranscriptRuntimeTarget;
+    completedCollectorTurn?: { startedAt: number; endedAt: number };
   },
 ): Promise<string | undefined> {
   const waitForReply = options?.waitForReply;
   const maxWaitMs = isFastTestRuntimeEnv() ? 50 : 1_500;
   const retryIntervalMs = isFastTestRuntimeEnv() ? FAST_TEST_RETRY_INTERVAL_MS : 100;
   const readOutput = () =>
-    readSubagentOutput(sessionKey, options?.outcome, { sessionTarget: options?.sessionTarget });
+    readSubagentOutput(sessionKey, options?.outcome, {
+      sessionTarget: options?.sessionTarget,
+      completedCollectorTurn: options?.completedCollectorTurn,
+    });
   const immediate = await readOutput();
   if (immediate?.trim()) {
     return immediate;
@@ -264,7 +354,22 @@ export async function readSubagentRunAnnounceResult(
   });
 }
 
-/** Prepare complete result text without changing the bounded lifecycle evidence. */
+export async function readSubagentRunFinalAnswer(
+  child: SubagentRunRecord,
+): Promise<string | undefined> {
+  return (await readSubagentRunFinalAnswerEvidence(child))?.text;
+}
+
+export async function readSubagentRunFinalAnswerEvidence(child: SubagentRunRecord) {
+  return await readSubagentRunFinalAnswerUsing(child, {
+    findTranscriptEvent,
+    findSessionTranscriptArchiveEventReadOnly,
+    getRuntimeConfig,
+    readSubagentSessionEntry,
+    resolveSessionStorePathCore,
+  });
+}
+
 export async function readChildCompletionFindings(
   children: SubagentRunRecord[],
   readSubagentRun?: AnnounceRunReader,
@@ -275,7 +380,7 @@ export async function readChildCompletionFindings(
     children.map(async (observed) => {
       const prepared = await readSubagentRunAnnounceResult(observed, readCurrent);
       const child = readCurrent(observed.runId);
-      if (!child || !prepared.isCurrent()) {
+      if (!child) {
         throw new SubagentAnnouncePreparationConflictError(
           "A child result changed while preparing the completion batch.",
         );
@@ -289,56 +394,49 @@ export async function readChildCompletionFindings(
       "A child result changed while preparing the completion batch.",
     );
   }
-  return {
-    text: buildChildCompletionFindings(
-      results.map(({ child, text }) => ({
-        childSessionKey: child.childSessionKey,
-        task: child.task,
-        taskName: child.taskName,
-        label: child.label,
-        createdAt: child.createdAt,
-        endedReason: child.endedReason,
-        execution: child.execution,
-        completion: child.completion,
+  const findings = prepareChildCompletionFindings(
+    results.map(({ child, text, turnTainted }) =>
+      Object.assign({}, child, {
         announceResult: text,
-      })),
+        leftoverCommands: describeReadyEndedSubagentCommands(child),
+        turnTainted,
+      }),
     ),
-    isCurrent,
-  };
+  );
+  return { text: findings?.text, turnTainted: findings?.turnTainted, isCurrent };
 }
 
 export function dedupeLatestChildCompletionRows<
-  T extends ChildCompletionRow & { runId: string; generation?: number },
+  T extends ChildCompletionRow & { runId: string; taskRunId?: string; generation?: number },
 >(children: T[]): T[] {
-  const latestByChildSessionKey = new Map<string, (typeof children)[number]>();
+  const latestByChildOwner = new Map<string, (typeof children)[number]>();
   for (const child of children) {
-    recordLatestSubagentRun(latestByChildSessionKey, child.childSessionKey, child);
+    const key = JSON.stringify([
+      resolveSubagentChildAgentId(child),
+      child.childSessionKey,
+      child.taskRunId,
+    ]);
+    recordLatestSubagentRun(latestByChildOwner, key, child);
   }
-  return [...latestByChildSessionKey.values()];
+  return [...latestByChildOwner.values()];
 }
 
-export function filterCurrentDirectChildCompletionRows<
-  T extends ChildCompletionRow & {
-    runId: string;
-    childAgentId?: string;
-    requesterSessionKey: string;
-    requesterAgentId?: string;
-  },
->(
-  children: T[],
+export function filterCurrentDirectChildCompletionRows(
+  children: readonly SubagentRunRecord[],
   params: {
     requesterSessionKey: string;
     requesterAgentId?: string;
-    getLatestSubagentRunByChildSessionKey: (
-      childSessionKey: string,
-      childAgentId?: string,
-    ) => SubagentRunReadRecord | null;
+    getLatestSubagentRunByChildSessionKey: LatestSubagentRunReadIndex<SubagentRunReadRecord>["getLatestSubagentRun"];
   },
-): T[] {
+): SubagentRunRecord[] {
   return children.filter((child) => {
+    if (child.killReconciliation?.supersededAt !== undefined) {
+      return false;
+    }
     const latest = params.getLatestSubagentRunByChildSessionKey(
       child.childSessionKey,
       child.childAgentId,
+      child.taskRunId ? child : undefined,
     );
     if (!latest) {
       return true;
@@ -352,7 +450,7 @@ export function filterCurrentDirectChildCompletionRows<
 }
 
 export function selectCurrentRequesterCompletionRows(params: {
-  rows: SubagentRunRecord[];
+  rows: readonly SubagentRunRecord[];
   requesterSessionKey: string;
   requesterAgentId?: string;
   frozenBatch: boolean;
@@ -402,7 +500,7 @@ export async function buildCompactAnnounceStatsLine(params: {
   const output = entry?.outputTokens;
   const hasDirectionalUsage = typeof input === "number" || typeof output === "number";
   const ioTotal = (input ?? 0) + (output ?? 0);
-  const promptCache = resolveFreshSessionTotalTokens(entry);
+  const contextTokens = resolveFreshSessionTotalTokens(entry);
   const runtimeMs =
     typeof params.startedAt === "number" && typeof params.endedAt === "number"
       ? Math.max(0, params.endedAt - params.startedAt)
@@ -412,12 +510,12 @@ export async function buildCompactAnnounceStatsLine(params: {
     `runtime ${formatDurationCompact(runtimeMs) ?? "n/a"}`,
     hasDirectionalUsage
       ? `tokens ${formatTokenCount(ioTotal)} (in ${formatTokenCount(input)} / out ${formatTokenCount(output)})`
-      : promptCache === undefined
+      : contextTokens === undefined
         ? "tokens unknown"
-        : `tokens ${formatTokenCount(promptCache)} prompt/cache`,
+        : `tokens ${formatTokenCount(contextTokens)} context`,
   ];
-  if (hasDirectionalUsage && typeof promptCache === "number" && promptCache > ioTotal) {
-    parts.push(`prompt/cache ${formatTokenCount(promptCache)}`);
+  if (hasDirectionalUsage && typeof contextTokens === "number" && contextTokens > ioTotal) {
+    parts.push(`context ${formatTokenCount(contextTokens)}`);
   }
   return `Stats: ${parts.join(" • ")}`;
 }

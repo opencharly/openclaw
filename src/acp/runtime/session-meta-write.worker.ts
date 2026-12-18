@@ -56,8 +56,6 @@ function readControlledAcpSessionMutation(
     database.db,
     buildAcpDatabaseSessionKey(control.sessionKey, control.agentId),
   );
-  // Read selection can skip an incompatible canonical row in favor of a legacy alias.
-  // A conditional update must not overwrite that other lifecycle when canonicalizing.
   if (destination && !acpSessionRowMatchesEntry(destination, entry)) {
     throw new Error("ACP controlled metadata destination binding changed before mutation");
   }
@@ -72,7 +70,6 @@ function readMutationSource(
   phase: "metadata preparation" | "legacy source consumption",
 ) {
   if ("kind" in input.source && input.source.kind === "memory") {
-    // Memory entries have one in-process owner and no legacy disk provenance.
     return input.source.snapshot;
   }
   if ("kind" in input.source && input.source.kind === "reset") {
@@ -81,17 +78,6 @@ function readMutationSource(
       throw new Error(`Canonical ACP session changed before ${phase}.`);
     }
     return { entry: current.entry, sources: [] };
-  }
-  if ("kind" in input.source) {
-    // The host grant revalidates this exact actor snapshot; never reopen its sentinel.
-    const current = input.source.snapshot;
-    assertAcpSessionMutationEntry(
-      current.entry,
-      input.entry ?? null,
-      input.expectedControlBinding,
-      phase,
-    );
-    return current;
   }
   return readAcpSessionSourceInWorker({ ...input, source: input.source }, phase);
 }

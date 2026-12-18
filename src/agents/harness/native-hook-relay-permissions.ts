@@ -1,15 +1,18 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { resolveExpiresAtMsFromDurationMs } from "@openclaw/normalization-core/number-coercion";
+import { writeStableStringify } from "@openclaw/normalization-core/stable-stringify";
 import { racePromiseWithAbortSignal } from "../../infra/abort-signal.js";
 import { isApprovalNotFoundError } from "../../infra/approval-errors.js";
 import { pruneMapToMaxSize } from "../../infra/map-size.js";
 import {
+  formatSystemRunBindingRecovery,
   prepareSystemRunMutableFileBinding,
   revalidateSystemRunMutableFileBinding,
   type SystemRunMutableFileBinding,
 } from "../../infra/system-run-approval-binding.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { PluginApprovalResolutions } from "../../plugins/types.js";
+import { mergeParamsWithApprovalOverrides } from "../agent-tools.before-tool-call.approval.js";
 import {
   cancelDeferredPluginToolApproval,
   requestDeferredPluginToolApproval,
@@ -17,28 +20,32 @@ import {
 } from "../agent-tools.before-tool-call.js";
 import { formatMcpCodexApprovalRemedy } from "../mcp-codex-tool-approval.js";
 import { callGatewayTool } from "../tools/gateway.js";
-import { formatNativeHookRelayApprovalPresentation } from "./native-hook-relay-approval-presentation.js";
+import {
+  formatNativeHookRelayApprovalPresentation,
+  NATIVE_SHELL_APPROVAL_TOOLS,
+} from "./native-hook-relay-approval-presentation.js";
 import {
   nativeHookRelayParamsWereRewritten,
-  normalizeNativeHookToolName,
+  readCodexInexactNumberSources,
   readCodexToolInput,
 } from "./native-hook-relay-codec.js";
+import type {
+  NativeHookRelayPendingPermissionApproval,
+  NativeHookRelayPreToolUseApproval,
+  NativeHookRelayRegistration,
+} from "./native-hook-relay-contexts.js";
 import { codexNativeHookRelayResponseCodec as codexResponses } from "./native-hook-relay-response-codec.js";
 import {
   MAX_NATIVE_HOOK_RELAY_INVOCATIONS,
   nativeHookRelayState,
 } from "./native-hook-relay-state.js";
 import type {
-  JsonValue,
   NativeHookRelayDeferredApprovalOutcome,
   NativeHookRelayInvocation,
   NativeHookRelayPermissionApprovalRequest,
   NativeHookRelayPermissionApprovalRequester,
   NativeHookRelayPermissionApprovalResult,
-  NativeHookRelayPendingPermissionApproval,
-  NativeHookRelayPreToolUseApproval,
   NativeHookRelayProcessResponse,
-  NativeHookRelayRegistration,
 } from "./native-hook-relay-types.js";
 import { readOptionalNonEmptyString } from "./native-hook-relay-utils.js";
 
@@ -46,18 +53,10 @@ type NativeHookRelayDeferredToolApprovalRequester = typeof requestDeferredPlugin
 
 const DEFAULT_PERMISSION_TIMEOUT_MS = 120_000;
 const PERMISSION_ALLOW_ALWAYS_TTL_MS = 30 * 60 * 1000;
-const MAX_PERMISSION_FINGERPRINT_SORT_KEYS = 200;
 const MAX_PERMISSION_APPROVALS_PER_WINDOW = 12;
 const PERMISSION_APPROVAL_WINDOW_MS = 60_000;
 const MAX_PERMISSION_ALLOW_ALWAYS_ENTRIES = 512;
 const log = createSubsystemLogger("agents/harness/native-hook-relay");
-const NATIVE_SHELL_APPROVAL_TOOLS = new Set([
-  "bash",
-  "exec",
-  "exec_command",
-  "shell",
-  "shell_command",
-]);
 
 const {
   pendingPermissionApprovals,
@@ -103,8 +102,6 @@ export function setNativeHookRelayPreToolUseApproval(params: {
       pendingPreToolUseApprovals.delete(oldestKey);
     }
   }
-  // Publish/detach before notifying: cancellation callbacks may replace or
-  // retire this relay synchronously, and their successor must remain authoritative.
   if (previousApproval) {
     cancelDeferredPluginToolApproval(previousApproval.deferredApproval);
   }
@@ -123,8 +120,6 @@ export function detachNativeHookRelayApprovalState(relayId: string): () => void 
     }
   }
   const permissionApprovals = detachNativeHookRelayPermissionState(relayId);
-  // Detach every old entry before any callback can register a same-id successor.
-  // Completion finalizers still compare object identity before deleting entries.
   return () => {
     for (const approval of preToolUseApprovals) {
       cancelDeferredPluginToolApproval(approval.deferredApproval);
@@ -163,8 +158,19 @@ async function resolveNativeHookRelayPreToolUseApproval(
   pendingApproval: NativeHookRelayPreToolUseApproval,
   signal?: AbortSignal,
 ): Promise<NativeHookRelayDeferredApprovalOutcome> {
+  const deferred = pendingApproval.deferredApproval;
+  const candidate = mergeParamsWithApprovalOverrides(deferred.baseParams, deferred.overrideParams);
+  if (nativeHookRelayParamsWereRewritten(pendingApproval.originalParamsFingerprint, candidate)) {
+    cancelDeferredPluginToolApproval(deferred);
+    return {
+      handled: true,
+      outcome: "denied",
+      reason:
+        "OpenClaw tool policy rewrote Codex app-server approval params; refusing original request.",
+    };
+  }
   const outcome = await nativeHookRelayDeferredToolApprovalRequester({
-    deferredApproval: pendingApproval.deferredApproval,
+    deferredApproval: deferred,
     signal,
   });
   if (outcome.blocked) {
@@ -193,12 +199,11 @@ async function resolveNativeHookRelayPreToolUseApproval(
 export async function runNativeHookRelayPermissionRequest(params: {
   registration: NativeHookRelayRegistration;
   invocation: NativeHookRelayInvocation;
+  toolName: string;
 }): Promise<NativeHookRelayProcessResponse> {
   const mcpToolName = params.invocation.toolName?.startsWith("mcp__")
     ? params.invocation.toolName
     : undefined;
-  // Native MCP names can be hashed or trimmed. Only Codex knows the exact server;
-  // defer so full posture cannot bypass plugin-app policy before elicitation.
   if (mcpToolName && params.registration.deferMcpToolApprovals) {
     return codexResponses.renderNoopResponse();
   }
@@ -208,19 +213,23 @@ export async function runNativeHookRelayPermissionRequest(params: {
     sessionId: params.registration.sessionId,
     ...(params.registration.sessionKey ? { sessionKey: params.registration.sessionKey } : {}),
     runId: params.registration.runId,
-    toolName: mcpToolName ?? normalizeNativeHookToolName(params.invocation.toolName),
+    toolName: mcpToolName ?? params.toolName,
     ...(params.invocation.toolUseId ? { toolCallId: params.invocation.toolUseId } : {}),
     ...(params.invocation.cwd ? { cwd: params.invocation.cwd } : {}),
     ...(params.invocation.model ? { model: params.invocation.model } : {}),
-    toolInput: readCodexToolInput(params.invocation.rawPayload),
+    toolInput: readCodexToolInput(params.invocation.rawPayload, params.toolName),
+    inexactNumbers: readCodexInexactNumberSources(params.invocation.rawPayload),
     ...(params.registration.signal ? { signal: params.registration.signal } : {}),
   };
   const mcpServerName = /^mcp__(.+?)__/.exec(request.toolName)?.[1];
   const mutableFileBinding = await prepareNativeHookMutableFileBinding(request);
-  // File preparation yields; a disconnected callback must not create a new approval.
   params.registration.assertActive?.();
   if (!mutableFileBinding.ok) {
-    return codexResponses.renderPermissionDecisionResponse("deny", mutableFileBinding.message);
+    const recovery = formatSystemRunBindingRecovery(mutableFileBinding.message);
+    return codexResponses.renderPermissionDecisionResponse(
+      "deny",
+      recovery ? `${mutableFileBinding.message}. ${recovery}` : mutableFileBinding.message,
+    );
   }
   const approvalKey = nativeHookRelayPermissionApprovalKey({
     registration: params.registration,
@@ -254,8 +263,6 @@ export async function runNativeHookRelayPermissionRequest(params: {
     });
     params.registration.assertActive?.();
     if ((decision === "allow" || decision === "allow-always") && mutableFileBinding.binding) {
-      // PermissionRequest is OpenClaw's last boundary before the native runtime
-      // owns spawn; recheck after the wait before returning its allow response.
       const current = await revalidateSystemRunMutableFileBinding({
         binding: mutableFileBinding.binding,
         cwd: request.cwd,
@@ -289,8 +296,6 @@ export async function runNativeHookRelayPermissionRequest(params: {
       `native hook permission approval failed; deferring to provider approval path: ${String(error)}`,
     );
   }
-  // A PermissionRequest no-op is not an allow decision. Codex interprets it as
-  // "no hook decision" and falls through to its normal guardian/user approval path.
   return codexResponses.renderNoopResponse();
 }
 
@@ -338,9 +343,6 @@ async function waitForNativeHookRelayPermissionApproval(params: {
   try {
     return await racePromiseWithAbortSignal(approval.promise, params.registration.signal);
   } finally {
-    // A duplicate callback owns its wait, not the shared approval request.
-    // Only the admitted host can retract an accepted Gateway approval. Public
-    // callers keep dedup until decision/expiry so a retry rejoins that prompt.
     approval.waiters--;
     if (
       approval.cancelWhenUnobserved &&
@@ -361,7 +363,7 @@ function nativeHookRelayPermissionApprovalKey(params: {
   return JSON.stringify([
     params.registration.relayId,
     params.registration.runId,
-    params.request.toolCallId,
+    params.request.toolCallId ?? [randomUUID()],
     permissionRequestContentFingerprint(params.request),
     params.binding ? permissionRequestBindingFingerprint(params.binding) : "no-file-binding",
   ]);
@@ -400,8 +402,6 @@ function nativeHookRelayPermissionAllowAlwaysKey(params: {
   request: NativeHookRelayPermissionApprovalRequest;
   binding?: SystemRunMutableFileBinding;
 }): string {
-  // MCP consent covers the tool; executable/file grants must remain input- and
-  // content-bound so approving one invocation cannot authorize another program.
   return createHash("sha256")
     .update(
       JSON.stringify([
@@ -428,76 +428,8 @@ function permissionRequestContentFingerprint(
   hash.update("\0");
   hash.update(request.cwd ?? "");
   hash.update("\0");
-  updateJsonHash(hash, request.toolInput);
+  writeStableStringify(request.toolInput, (chunk) => hash.update(chunk));
   return hash.digest("hex");
-}
-
-function updateJsonHash(hash: ReturnType<typeof createHash>, value: JsonValue): void {
-  if (value === null) {
-    hash.update("null");
-    return;
-  }
-  if (typeof value !== "object") {
-    hash.update(`${typeof value}:`);
-    hash.update(typeof value === "string" ? JSON.stringify(value) : String(value));
-    return;
-  }
-  if (Array.isArray(value)) {
-    hash.update("[");
-    for (const item of value) {
-      updateJsonHash(hash, item);
-      hash.update(",");
-    }
-    hash.update("]");
-    return;
-  }
-  hash.update("{");
-  const { keys, truncated } = readBoundedOwnKeys(value, MAX_PERMISSION_FINGERPRINT_SORT_KEYS);
-  const appendEntry = (key: string) => {
-    hash.update(JSON.stringify(key));
-    hash.update(":");
-    const item = value[key];
-    if (item !== undefined) {
-      updateJsonHash(hash, item);
-    }
-    hash.update(",");
-  };
-  for (const key of keys) {
-    appendEntry(key);
-  }
-  if (truncated) {
-    // Keep ordinary objects order-independent without sorting a broad native
-    // hook payload. The tail remains content-sensitive in traversal order.
-    const sortedKeySet = new Set(keys);
-    hash.update("#object-tail:");
-    for (const key in value) {
-      if (!Object.hasOwn(value, key) || sortedKeySet.has(key)) {
-        continue;
-      }
-      appendEntry(key);
-    }
-  }
-  hash.update("}");
-}
-
-function readBoundedOwnKeys(
-  value: Record<string, unknown>,
-  maxKeys: number,
-): { keys: string[]; truncated: boolean } {
-  const keys: string[] = [];
-  let truncated = false;
-  for (const key in value) {
-    if (!Object.hasOwn(value, key)) {
-      continue;
-    }
-    if (keys.length >= maxKeys) {
-      truncated = true;
-      break;
-    }
-    keys.push(key);
-  }
-  keys.sort();
-  return { keys, truncated };
 }
 
 function consumeNativeHookRelayPermissionBudget(relayId: string, now = Date.now()): boolean {
@@ -531,7 +463,6 @@ function rememberNativeHookRelayPermissionAllowAlways(
   now = Date.now(),
 ): void {
   pruneNativeHookRelayPermissionAllowAlways(now);
-  // MCP grants end with their relay registration, not a wall-clock timeout.
   const expiresAtMs = params.mcpTool
     ? undefined
     : resolveExpiresAtMsFromDurationMs(PERMISSION_ALLOW_ALWAYS_TTL_MS, { nowMs: now });
@@ -540,6 +471,35 @@ function rememberNativeHookRelayPermissionAllowAlways(
   }
   permissionAllowAlwaysApprovals.set(params.key, { relayId: params.relayId, expiresAtMs });
   pruneMapToMaxSize(permissionAllowAlwaysApprovals, MAX_PERMISSION_ALLOW_ALWAYS_ENTRIES);
+}
+
+export function hasHostPermissionAllowAlways(scope: readonly unknown[]): boolean {
+  return hasNativeHookRelayPermissionAllowAlways(hostPermissionAllowAlwaysKey(scope));
+}
+
+export function rememberHostPermissionAllowAlways(params: {
+  scopeId: string;
+  scope: readonly unknown[];
+}): void {
+  rememberNativeHookRelayPermissionAllowAlways({
+    key: hostPermissionAllowAlwaysKey(params.scope),
+    relayId: params.scopeId,
+    mcpTool: false,
+  });
+}
+
+export function forgetHostPermissionAllowAlways(scopeId: string): void {
+  for (const [key, entry] of permissionAllowAlwaysApprovals) {
+    if (entry.relayId === scopeId) {
+      permissionAllowAlwaysApprovals.delete(key);
+    }
+  }
+}
+
+function hostPermissionAllowAlwaysKey(scope: readonly unknown[]): string {
+  return createHash("sha256")
+    .update(JSON.stringify(["host", ...scope]))
+    .digest("hex");
 }
 
 export function pruneNativeHookRelayPermissionAllowAlways(now = Date.now()): void {
@@ -625,8 +585,6 @@ async function requestNativeHookRelayPermissionApproval(
       timeoutMs,
       approvalHost,
     });
-    // Bind the verdict to the request that parked this call. A stale or
-    // misrouted reply must never release a different tool gate.
     if (!waitResult || waitResult.id !== approvalId) {
       return "defer";
     }

@@ -1,13 +1,9 @@
+import { acquireSessionActorStorage } from "../config/sessions/session-actor-storage-acquisition.js";
 import {
   getSessionActorStorageBinding,
-  captureSessionActorStorageOwner,
   runWithSessionActorStorage,
   type SessionActorStorageBinding,
 } from "../config/sessions/session-actor-storage-binding.js";
-import {
-  captureIncognitoSessionBinding,
-  withIncognitoSessionBinding,
-} from "../config/sessions/session-incognito-binding.js";
 import { captureOperatorToolGatewayContinuationContext } from "../gateway/server-plugin-in-process-dispatch.js";
 import { emitAgentEvent, getAgentEventLifecycleGeneration } from "../infra/agent-events.js";
 import { formatErrorMessage } from "../infra/errors.js";
@@ -31,12 +27,10 @@ import {
 } from "./subagents/announce/subagent-announce-delivery.runtime.js";
 import { getGatewayToolCallerIdentity } from "./tools/gateway-caller-context.js";
 
-/** A host-issued hold on one requester's accepted completion work, never arbitrary tools. */
 export type AgentHarnessCompletionCustody = {
   readonly signal: AbortSignal;
   isCurrent(): boolean;
   retain(): AgentHarnessCompletionCustody;
-  /** End native execution custody after the native terminal handoff, without losing delivery authority. */
   settleExecution(): void;
   release(): void;
 };
@@ -70,7 +64,6 @@ function getCompletionOwner(
   return owner;
 }
 
-/** Retains admitted completion work for this exact physical requester lifecycle. */
 export function captureAgentHarnessCompletionCustody(
   scope: AgentHarnessCompletionScope,
 ): Promise<AgentHarnessCompletionCustody | undefined> {
@@ -82,8 +75,7 @@ export function captureAgentHarnessCompletionCustody(
     return Promise.resolve(undefined);
   }
   const root = retainGatewayRootWorkAdmissionContinuationScope();
-  const selected = getSessionActorStorageBinding({});
-  if (selected && isIncognitoSessionKey(scope.requesterSessionKey)) {
+  if (isIncognitoSessionKey(scope.requesterSessionKey)) {
     let handedOff = false;
     const work = context.trackExecution(async () => {
       let acquired: SessionActorStorageBinding | undefined;
@@ -98,29 +90,18 @@ export function captureAgentHarnessCompletionCustody(
         }
       };
       try {
-        let memory: SessionActorStorageBinding | undefined =
-          selected.actor.target.sessionKey === scope.requesterSessionKey ? selected : undefined;
-        if (!memory) {
-          const captured = captureSessionActorStorageOwner({
+        const memory = (acquired = await acquireSessionActorStorage(
+          {
             sessionKey: scope.requesterSessionKey,
             agentId: scope.requesterAgentId,
-          });
-          if (!captured?.owner) {
-            return undefined;
-          }
-          const actor = await captured.owner.acquireExisting(scope.requesterSessionKey, {
-            assertCurrent: () => captured.authority.assertCurrent(),
-            assertReadable: () => captured.authority.assertCurrent(),
-          });
-          if (!actor) {
-            return undefined;
-          }
-          memory = acquired = {
-            actor,
-            authority: captured.authority,
-            agentId: captured.agentId,
-            path: captured.path,
-          };
+          },
+          {
+            lifetime: { assertCurrent() {}, assertReadable() {} },
+            authority: { assertCurrent() {}, authorize() {} },
+          },
+        ));
+        if (!memory) {
+          return undefined;
         }
         const requester = memory;
         const custody = await runWithSessionActorStorage(requester, () =>
@@ -153,7 +134,6 @@ export function captureAgentHarnessCompletionCustody(
   const ready = createDeferredCore<AgentHarnessCompletionCustody | undefined>();
   let handedOff = false;
   let selectedRequester = false;
-  // The Gateway joins source release after the synchronous custody handoff.
   const work = context
     .trackExecution(() =>
       withSubagentRequesterSource(
@@ -208,8 +188,6 @@ export function captureAgentHarnessCompletionCustody(
       ),
     )
     .finally(() => {
-      // Native execution custody keeps its root until settleExecution; rejected
-      // admission never enters the callback and must release its unclaimed hold.
       if (!handedOff || selectedRequester) {
         root?.release();
       }
@@ -228,7 +206,6 @@ export function captureAgentHarnessCompletionCustody(
   return ready.promise;
 }
 
-/** Capture during admission; assignment/recovery owners retain their own holds before yielding. */
 async function captureAgentHarnessCompletionCustodyOwner(
   scopeInput: AgentHarnessCompletionScope,
   assertRequesterCurrent: () => void,
@@ -241,13 +218,8 @@ async function captureAgentHarnessCompletionCustodyOwner(
     agentId: scope.requesterAgentId,
   };
   const memory = getSessionActorStorageBinding(requesterTarget);
-  const requesterBinding = memory ? undefined : captureIncognitoSessionBinding(requesterTarget);
   const runInRequester = <T>(run: () => T): T =>
-    memory
-      ? runWithSessionActorStorage(memory, run)
-      : requesterBinding
-        ? withIncognitoSessionBinding(requesterBinding, run)
-        : run();
+    memory ? runWithSessionActorStorage(memory, run) : run();
   const resolver = getGatewayContextResolver(scope);
   const capture = () =>
     captureOperatorToolGatewayContinuationContext({
@@ -339,7 +311,6 @@ async function captureAgentHarnessCompletionCustodyOwner(
   }
 }
 
-/** Binds activity to one live native assignment, not a persisted Tasks projection. */
 export function createAgentHarnessCompletionEventSink(params: {
   scope: AgentHarnessCompletionScope;
   completionCustody: AgentHarnessCompletionCustody;
@@ -369,7 +340,6 @@ export function createAgentHarnessCompletionEventSink(params: {
     });
 }
 
-/** Only the completion SDK can enter retained authority; plugins cannot execute a callback in it. */
 export function runWithAgentHarnessCompletionCustody<T>(
   custody: AgentHarnessCompletionCustody,
   scope: AgentHarnessCompletionScope,
@@ -379,8 +349,7 @@ export function runWithAgentHarnessCompletionCustody<T>(
   return owner.run(run);
 }
 
-/** Revalidate the retained source at asynchronous delivery effect boundaries. */
-export function isAgentHarnessCompletionCustodyCurrent(
+function isAgentHarnessCompletionCustodyCurrent(
   custody: AgentHarnessCompletionCustody,
   scope: AgentHarnessCompletionScope,
 ): boolean {

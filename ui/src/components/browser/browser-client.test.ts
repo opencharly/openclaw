@@ -1,6 +1,9 @@
+import { runInNewContext } from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createDeferred } from "../../../../test/helpers/promise.js";
 import { i18n } from "../../i18n/index.ts";
 import {
+  scrollBrowserBy,
   fetchBrowserScreenshotDataUrl,
   requestBrowserDashboard,
   isBrowserScreencastUnsupportedError,
@@ -11,7 +14,7 @@ import {
   createBrowserClient,
   TestBrowserPanelHost,
 } from "./browser-panel-controller-test-support.ts";
-import { BrowserPanelOperationOwnership } from "./browser-panel-operation-ownership.ts";
+import { createBrowserPanelOperations } from "./browser-panel-operation-ownership.ts";
 
 afterEach(async () => {
   vi.useRealTimers();
@@ -45,7 +48,7 @@ describe("session browser requests", () => {
       if (surface === "dashboard" || surface === "session-dashboard") {
         host.dashboardTarget = { ...dashboard, sessionScoped: surface === "session-dashboard" };
       }
-      const ownership = new BrowserPanelOperationOwnership(host);
+      const ownership = createBrowserPanelOperations(host);
       const client = ownership.captureClient();
       if (!client) {
         throw new Error("Expected a live panel client");
@@ -192,7 +195,7 @@ describe("downloadBrowserDocument", () => {
           "https://assets.example.test/report",
           new AbortController().signal,
         ),
-      ).rejects.toThrow("No file returned.");
+      ).rejects.toThrow("The browser didn’t return the information needed to save the file.");
     },
   );
 });
@@ -215,7 +218,7 @@ describe("fetchBrowserScreenshotDataUrl", () => {
         authToken: null,
         path: "/tmp/missing.png",
       }),
-    ).rejects.toThrow("Screenshot fetch failed (404).");
+    ).rejects.toThrow("The screenshot request failed (HTTP 404).");
     expect(cancel).toHaveBeenCalledOnce();
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -231,8 +234,6 @@ describe("fetchBrowserScreenshotDataUrl", () => {
         signal.addEventListener(
           "abort",
           () => {
-            // Fetch rejects with the exact abort reason. DOM types define it as an Error,
-            // although jsdom does not preserve that prototype relationship at runtime.
             reject(signal.reason as Error);
           },
           { once: true },
@@ -250,18 +251,21 @@ describe("fetchBrowserScreenshotDataUrl", () => {
     expect(url).toBe("/openclaw/__openclaw__/assistant-media?source=%2Ftmp%2Fbrowser+shot.png");
     expect(init?.signal?.aborted).toBe(false);
 
-    const outcome = expect(request).rejects.toMatchObject({ name: "TimeoutError" });
+    const outcome = request.catch((error: unknown) => error);
     await vi.advanceTimersByTimeAsync(29_999);
     expect(init?.signal?.aborted).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
 
-    await outcome;
+    expect(await outcome).toMatchObject({
+      name: "TimeoutError",
+      message: "The screenshot took too long to load.",
+    });
     expect(init?.signal?.aborted).toBe(true);
   });
 
   it("aborts a stalled screenshot body after the request deadline", async () => {
     vi.useFakeTimers();
-    let bodyReadStarted = false;
+    const bodyReadStarted = createDeferred();
     const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
       const signal = init?.signal;
       if (!signal) {
@@ -270,7 +274,7 @@ describe("fetchBrowserScreenshotDataUrl", () => {
       return {
         ok: true,
         blob: async () => {
-          bodyReadStarted = true;
+          bodyReadStarted.resolve();
           return await new Promise<Blob>((_resolve, reject) => {
             const rejectWithAbortReason = () => reject(signal.reason as Error);
             if (signal.aborted) {
@@ -290,9 +294,7 @@ describe("fetchBrowserScreenshotDataUrl", () => {
       path: "/tmp/browser shot.png",
     });
     const [, init] = fetchMock.mock.calls[0] ?? [];
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(bodyReadStarted).toBe(true);
+    await bodyReadStarted.promise;
     expect(init?.signal?.aborted).toBe(false);
 
     const outcome = expect(request).rejects.toMatchObject({ name: "TimeoutError" });
@@ -303,6 +305,34 @@ describe("fetchBrowserScreenshotDataUrl", () => {
     await outcome;
     expect(init?.signal?.aborted).toBe(true);
   });
+
+  it.each(["load", "error"])(
+    "reports the screenshot read fallback on an incomplete %s event",
+    async (event) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn<typeof fetch>(async () => new Response("screenshot bytes")),
+      );
+      vi.stubGlobal(
+        "FileReader",
+        class extends EventTarget {
+          result = null;
+          error = null;
+          readAsDataURL() {
+            queueMicrotask(() => this.dispatchEvent(new Event(event)));
+          }
+        },
+      );
+
+      await expect(
+        fetchBrowserScreenshotDataUrl({
+          resourceBasePath: "/openclaw",
+          authToken: null,
+          path: "/tmp/screenshot.png",
+        }),
+      ).rejects.toThrow("Your browser couldn’t read the screenshot it received.");
+    },
+  );
 
   it("localizes screenshot failures while preserving the HTTP status", async () => {
     i18n.registerTranslation("pt-BR", {
@@ -335,5 +365,129 @@ describe("browser screencast requests", () => {
     [{ details: { body: { code: "SCREENCAST_UNSUPPORTED" } } }, true],
   ])("recognizes structured unsupported failures (%s)", (error, expected) => {
     expect(isBrowserScreencastUnsupportedError(error)).toBe(expected);
+  });
+});
+
+describe("browser wheel script", () => {
+  function scroller(id: string, overflow: string, size: { client: number; scroll: number }) {
+    const el = document.createElement(id === "body" ? "body" : "div");
+    el.id = id;
+    el.style.overflowY = overflow;
+    el.style.overflowX = overflow;
+    for (const axis of ["Height", "Width"] as const) {
+      Object.defineProperty(el, `client${axis}`, { configurable: true, value: size.client });
+      Object.defineProperty(el, `scroll${axis}`, { configurable: true, value: size.scroll });
+    }
+    const scrollBy = vi.fn();
+    el.scrollBy = scrollBy;
+    return { el, scrollBy };
+  }
+
+  async function runAt(
+    target: Element | null,
+    params: Omit<Parameters<typeof scrollBrowserBy>[1], "targetId">,
+  ) {
+    Object.defineProperty(document, "elementFromPoint", {
+      configurable: true,
+      value: vi.fn(() => target),
+    });
+    const windowScroll = vi.spyOn(window, "scrollBy").mockImplementation(() => {});
+    const { client } = createBrowserClient(async (envelope) => {
+      const fn = envelope.body?.fn;
+      if (typeof fn !== "string") {
+        throw new Error("Expected a browser evaluate script");
+      }
+      return {
+        result: runInNewContext(`(${fn})()`, {
+          document,
+          window,
+          getComputedStyle,
+          ShadowRoot,
+        }),
+      };
+    });
+    await scrollBrowserBy(client, { targetId: "tab-a", ...params });
+    return { windowScroll };
+  }
+
+  afterEach(() => {
+    document.body.replaceChildren();
+    Reflect.deleteProperty(document, "elementFromPoint");
+  });
+
+  it("scrolls the nested scroller under the pointer instead of the document", async () => {
+    const { el: list, scrollBy } = scroller("list", "auto", { client: 300, scroll: 3000 });
+    const item = document.createElement("span");
+    list.append(item);
+    document.body.append(list);
+
+    const { windowScroll } = await runAt(item, {
+      deltaX: 0,
+      deltaY: 400,
+      point: { x: 150, y: 300 },
+    });
+
+    expect(scrollBy).toHaveBeenCalledExactlyOnceWith(0, 400);
+    expect(windowScroll).not.toHaveBeenCalled();
+  });
+
+  it("chains to the document when the scroller under the pointer cannot move further", async () => {
+    const { el: list, scrollBy } = scroller("list", "auto", { client: 300, scroll: 3000 });
+    list.scrollTop = 2700;
+    document.body.append(list);
+
+    const { windowScroll } = await runAt(list, { deltaX: 0, deltaY: 400, point: { x: 10, y: 10 } });
+
+    expect(scrollBy).not.toHaveBeenCalled();
+    expect(windowScroll).toHaveBeenCalledExactlyOnceWith(0, 400);
+  });
+
+  it("skips overflow-hidden ancestors and scrolls the document without a point", async () => {
+    const { el: clipped, scrollBy } = scroller("clipped", "hidden", { client: 300, scroll: 3000 });
+    document.body.append(clipped);
+
+    expect(
+      (await runAt(clipped, { deltaX: 0, deltaY: 120, point: { x: 5, y: 5 } })).windowScroll,
+    ).toHaveBeenCalledExactlyOnceWith(0, 120);
+    expect(scrollBy).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+    expect(
+      (await runAt(clipped, { deltaX: 30, deltaY: 0 })).windowScroll,
+    ).toHaveBeenCalledExactlyOnceWith(30, 0);
+  });
+  it.each([
+    { left: 0, delta: -40, nested: true },
+    { left: -100, delta: 40, nested: true },
+    { left: -2700, delta: -40, nested: false },
+    { left: 0, delta: 40, nested: false },
+  ])("scrolls or chains RTL input at $left by $delta", async ({ left, delta, nested }) => {
+    const { el, scrollBy } = scroller("rtl", "auto", { client: 300, scroll: 3000 });
+    el.style.direction = "rtl";
+    el.scrollLeft = left;
+    const { el: outer, scrollBy: scrollOuter } = scroller("outer", "auto", {
+      client: 300,
+      scroll: 3000,
+    });
+    outer.style.direction = "rtl";
+    outer.scrollLeft = -100;
+    outer.append(el);
+    document.body.append(outer);
+    const { windowScroll } = await runAt(el, { deltaX: delta, deltaY: 0, point: { x: 10, y: 10 } });
+    expect(scrollBy).toHaveBeenCalledTimes(nested ? 1 : 0);
+    expect(scrollOuter).toHaveBeenCalledTimes(nested ? 0 : 1);
+    expect(windowScroll).not.toHaveBeenCalled();
+  });
+
+  it("scrolls an independently scrollable body", async () => {
+    const { el, scrollBy } = scroller("body", "auto", { client: 300, scroll: 3000 });
+    const previousBody = document.body;
+    document.documentElement.replaceChild(el, previousBody);
+    try {
+      const { windowScroll } = await runAt(el, { deltaX: 0, deltaY: 80, point: { x: 10, y: 10 } });
+      expect(scrollBy).toHaveBeenCalledExactlyOnceWith(0, 80);
+      expect(windowScroll).not.toHaveBeenCalled();
+    } finally {
+      document.documentElement.replaceChild(previousBody, el);
+    }
   });
 });

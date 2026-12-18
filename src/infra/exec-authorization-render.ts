@@ -1,3 +1,4 @@
+import { shellEscape as shellEscapeSingleArg } from "../shared/shell-quote.js";
 import type { SourceSpan } from "./command-explainer/types.js";
 import type { ExecSegmentSatisfiedBy } from "./exec-approvals-allowlist.js";
 import { resolvePlannedSegmentArgv } from "./exec-approvals-analysis.js";
@@ -20,11 +21,6 @@ type SourceReplacement = {
 
 const SHELL_BARE_TOKEN_PATTERN = /^[A-Za-z0-9_@%+=:,./-]+$/u;
 
-function shellEscapeSingleArg(value: string): string {
-  const singleQuoteEscape = `'"'"'`;
-  return `'${value.replace(/'/g, singleQuoteEscape)}'`;
-}
-
 function renderBareShellToken(value: string): string {
   return value.length > 0 && SHELL_BARE_TOKEN_PATTERN.test(value)
     ? value
@@ -32,19 +28,22 @@ function renderBareShellToken(value: string): string {
 }
 
 function hasUnquotedShellExpansionSource(value: string): boolean {
-  let quote: "single" | "double" | null = null;
+  let quote: "single" | "double" | "ansi" | null = null;
   let escaped = false;
   let atWordStart = true;
+  let previousUnescapedDollar = false;
   for (const char of value) {
     if (escaped) {
       escaped = false;
+      previousUnescapedDollar = false;
       continue;
     }
     if (quote !== "single" && char === "\\") {
       escaped = true;
+      previousUnescapedDollar = false;
       continue;
     }
-    if (quote === "single") {
+    if (quote === "single" || quote === "ansi") {
       if (char === "'") {
         quote = null;
       }
@@ -57,9 +56,11 @@ function hasUnquotedShellExpansionSource(value: string): boolean {
       continue;
     }
     if (char === "'") {
-      quote = "single";
+      quote = previousUnescapedDollar ? "ansi" : "single";
+      previousUnescapedDollar = false;
       continue;
     }
+    previousUnescapedDollar = char === "$" && !previousUnescapedDollar;
     if (char === '"') {
       quote = "double";
       continue;
@@ -142,7 +143,6 @@ function replacementForCandidate(params: {
   if (params.mode === "enforced" && hasArgumentShellExpansionSource(params.candidate)) {
     return { ok: false, reason: "shell expansion in enforced arguments" };
   }
-  // Shell builtins must stay in the shell; rewriting them to paths changes their semantics.
   const shouldRewrite =
     params.mode === "enforced"
       ? params.satisfiedBy !== "safeBuiltins"
@@ -150,7 +150,9 @@ function replacementForCandidate(params: {
   if (!shouldRewrite) {
     return null;
   }
-  const plannedArgv = resolvePlannedSegmentArgv(params.candidate.sourceSegment);
+  const plannedArgv = resolvePlannedSegmentArgv(params.candidate.sourceSegment, {
+    safeBin: params.satisfiedBy === "safeBins",
+  });
   if (!plannedArgv) {
     return { ok: false, reason: "segment execution plan unavailable" };
   }
@@ -252,7 +254,6 @@ export function buildAuthorizedShellCommandFromPlan(params: {
   });
 }
 
-/** Pins reviewed dispatches while retaining argument expansion and wrapper semantics. */
 export function buildReviewedShellCommandFromPlan(params: {
   plan: ExecAuthorizationPlan;
   binding: SystemRunMutableFileBinding;
@@ -324,7 +325,6 @@ export function buildReviewedShellCommandFromPlan(params: {
         params.plan.originalCommand,
         span,
         sourceStepSlice({ candidate, span }),
-        // Quote even ordinary paths: aliases can themselves be named absolute paths.
         shellEscapeSingleArg(operand.invocationPath),
       );
       if ("ok" in replacement) {

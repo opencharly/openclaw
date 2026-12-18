@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { sqlPublicationAnchor } from "../infra/sql-connection.js";
 import {
   getSqliteDatabaseAdmission,
   publishSqliteDatabaseAdmission,
@@ -11,7 +12,6 @@ import {
 } from "./openclaw-agent-db-metadata.js";
 import { agentDatabaseValidationKey } from "./openclaw-agent-db-validation-facts.js";
 
-/** Known derived-schema owners preserve agent contracts they do not change. */
 export function stageOpenClawAgentDatabaseSchemaExtension(db: DatabaseSync): void {
   const validation = getSqliteDatabaseAdmission(db, agentDatabaseValidationKey);
   if (!validation?.schema || Atomics.load(new Int32Array(validation.schema.valid), 0) !== 1) {
@@ -19,11 +19,10 @@ export function stageOpenClawAgentDatabaseSchemaExtension(db: DatabaseSync): voi
   }
   const metadata = readExistingAgentSchemaMeta(db);
   if (
-    !stageSqliteTransactionState(db, {
+    !stageSqliteTransactionState(sqlPublicationAnchor(db), {
       stage: () => {},
       rollback: () => {},
       commit: () => {
-        // Native settlement captures the extension's complete catalog, including virtual shadows.
         const facts = getAdmittedSqliteSchemaFacts(db);
         if (!facts) {
           return;

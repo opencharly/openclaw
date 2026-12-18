@@ -1,9 +1,9 @@
 /* @vitest-environment jsdom */
 
 import { expectDefined } from "@openclaw/normalization-core";
-import { html, render } from "lit";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { resetChatViewState } from "./chat-view-state.ts";
+import { cleanupSolid } from "../../test-helpers/mount-solid.ts";
+import { resetChatViewState } from "./chat-view-state.test-support.ts";
 import {
   getComposerTextarea,
   inputDraft,
@@ -73,7 +73,7 @@ describe("chat composer sizing", () => {
     flushFrames();
     expect(textarea.style.overflowY).toBe("hidden");
     expect(textarea.hasAttribute("data-scroll-fade-bottom")).toBe(false);
-    render(html``, container);
+    cleanupSolid();
     container.remove();
   });
 
@@ -116,7 +116,7 @@ describe("chat composer sizing", () => {
       });
       onTestFinished(() => {
         unsubscribe();
-        render(html``, container);
+        cleanupSolid();
       });
 
       inputDraft(container, "Short draft edited");
@@ -233,19 +233,33 @@ describe("chat composer sizing", () => {
     textarea.dispatchEvent(new InputEvent("input", { bubbles: true }));
     expect(textarea.style.height).toBe("42px");
     expect(textarea.style.overflowY).toBe("hidden");
-    const resizeTextarea = expectDefined(resizeCallback, "textarea resize observer");
+    const resizeTextarea = () => {
+      const size = [{ inlineSize: width, blockSize: clientHeight }];
+      expectDefined(resizeCallback, "textarea resize observer")(
+        [
+          {
+            target: textarea,
+            borderBoxSize: size,
+            contentBoxSize: size,
+            devicePixelContentBoxSize: size,
+            contentRect: new DOMRect(0, 0, width, clientHeight),
+          },
+        ],
+        {} as ResizeObserver,
+      );
+    };
     requestAnimationFrameMock.mockClear();
 
     scrollHeight = 180;
     clientHeight = 150;
-    resizeTextarea([], {} as ResizeObserver);
+    resizeTextarea();
     expect(textarea.style.overflowY).toBe("auto");
     expect(requestAnimationFrameMock).not.toHaveBeenCalled();
 
     width = 180;
     scrollHeight = 120;
     clientHeight = 120;
-    resizeTextarea([], {} as ResizeObserver);
+    resizeTextarea();
     expect(requestAnimationFrameMock).toHaveBeenCalledOnce();
     expect(textarea.style.height).toBe("42px");
 
@@ -254,10 +268,10 @@ describe("chat composer sizing", () => {
     expect(textarea.style.overflowY).toBe("hidden");
 
     width = 160;
-    resizeTextarea([], {} as ResizeObserver);
+    resizeTextarea();
     expect(requestAnimationFrameMock).toHaveBeenCalledTimes(2);
     const pendingAdjustmentFrame = nextAnimationFrameId;
-    render(html``, container);
+    cleanupSolid();
     expect(cancelAnimationFrameMock).toHaveBeenCalledWith(pendingAdjustmentFrame);
   });
 });

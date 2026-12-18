@@ -16,17 +16,17 @@ import {
 
 type InspectionError = NativeErrorResponse & { stateError?: OpenClawStateWorkerErrorPayload };
 
-/** Private IPC between the bundled inspection child and its scheduler. */
 export type AgentSchemaInspectionResponse =
   | { requestId: number; ok: false; error: InspectionError }
   | {
       requestId: number;
       ok: true;
       inspection: (Omit<AgentSchemaInspection, "failure"> & { failure?: InspectionError }) | null;
-      stateInspection?: Omit<StateSchemaInspection, "inspectionErrors"> & {
-        inspectionErrors: InspectionError[];
-      };
-      schemaContracts?: StateSchemaInspection["schemaContracts"];
+      stateInspection?:
+        | (Omit<StateSchemaInspection, "inspectionErrors"> & {
+            inspectionErrors: InspectionError[];
+          })
+        | null;
     };
 
 export function serializeAgentSchemaInspectionError(value: unknown): InspectionError {

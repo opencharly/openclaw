@@ -1,30 +1,33 @@
-// Installs package directories under canonical plugin roots.
 import { randomUUID } from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { assertDirectoryIdentitySync, readDirectoryIdentity } from "@openclaw/fs-safe/advanced";
-import {
-  movePathWithCopyFallback,
-  type MovePathPublicationReceipt,
-} from "@openclaw/fs-safe/atomic";
-import { isRecord as isObjectRecord } from "@openclaw/normalization-core/record-coerce";
+import type { MovePathPublicationReceipt } from "@openclaw/fs-safe/atomic";
+import { terminalText } from "../../packages/terminal-core/src/safe-text.js";
 import { runCommandWithTimeout } from "../process/exec.js";
 import { hasErrnoCode } from "./errno.js";
 import { isRemovalIoError, removePathWithinRoot } from "./fs-safe-remove.js";
 import { FsSafeError, pathExists } from "./fs-safe.js";
 import { resolveInstallWorkTimeoutMs } from "./install-mode-options.js";
+import { sanitizeManifestForNpmInstall } from "./install-package-manifest.js";
 import { withInstallActivity, type InstallActivityObserver } from "./install-progress.js";
-import { assertCanonicalPathWithinBase } from "./install-safe-path.js";
+import {
+  assertCanonicalPathWithinBase,
+  assertInstallBaseStable,
+  INSTALL_BASE_CHANGED_ERROR_MESSAGE,
+  INSTALL_TRANSACTION_DIR_PREFIX,
+  resolveInstallPublishTarget,
+} from "./install-safe-path.js";
 import { formatNpmCommandFailureOutput } from "./install-source-utils.js";
-import { tryReadJson, writeJson } from "./json-files.js";
 import { retainMutationAuthority } from "./mutation-authority.js";
 import { resolveNpmCommand } from "./npm-command.js";
+import { movePackageRoot } from "./package-update-filesystem.js";
 import { createSafeNpmInstallArgs, createSafeNpmInstallEnv } from "./safe-package-install.js";
+import { copyWindowsJunction } from "./windows-junction-copy.js";
 
 type InstallSourceHardlinks = "package-manager" | "reject";
 
-const INSTALL_BASE_CHANGED_ERROR_MESSAGE = "install base directory changed during install";
 const INSTALL_BASE_CHANGED_ABORT_WARNING =
   "Install base directory changed during install; aborting staged publish.";
 const INSTALL_BASE_CHANGED_BACKUP_WARNING =
@@ -38,7 +41,7 @@ type HiddenProjectConfigFile = {
   hiddenPath: string;
 } | null;
 
-type InstallPackageDirFailure = { ok: false; error: string };
+type InstallPackageDirFailure = { ok: false; error: string; recoveryIncomplete?: boolean };
 type InstallPackageDirSuccess = { ok: true };
 
 export function hasPackageRuntimeDependencies(manifest: {
@@ -49,53 +52,6 @@ export function hasPackageRuntimeDependencies(manifest: {
     Object.keys(manifest.dependencies ?? {}).length > 0 ||
     Object.keys(manifest.optionalDependencies ?? {}).length > 0
   );
-}
-
-async function sanitizeManifestForNpmInstall(
-  targetDir: string,
-  omitOpenClawHostDependency: boolean,
-): Promise<() => Promise<void>> {
-  const manifestPath = path.join(targetDir, "package.json");
-  const parsed = await tryReadJson<unknown>(manifestPath);
-  if (!isObjectRecord(parsed)) {
-    return () => Promise.resolve();
-  }
-  const manifest = parsed;
-  const originalManifest = await fs.readFile(manifestPath);
-  let changed = false;
-
-  // npm resolves omitted development dependencies even when it does not install them.
-  if (Object.hasOwn(manifest, "devDependencies")) {
-    delete manifest.devDependencies;
-    changed = true;
-  }
-
-  if (omitOpenClawHostDependency) {
-    for (const key of [
-      "dependencies",
-      "optionalDependencies",
-      "peerDependencies",
-      "peerDependenciesMeta",
-    ] as const) {
-      const dependencies = manifest[key];
-      if (!isObjectRecord(dependencies) || !Object.hasOwn(dependencies, "openclaw")) {
-        continue;
-      }
-      delete dependencies.openclaw;
-      if (Object.keys(dependencies).length === 0) {
-        delete manifest[key];
-      }
-      changed = true;
-    }
-  }
-
-  if (changed) {
-    await writeJson(manifestPath, manifest, { trailingNewline: true });
-    return async () => {
-      await fs.writeFile(manifestPath, originalManifest);
-    };
-  }
-  return () => Promise.resolve();
 }
 
 async function hideProjectNpmConfigForInstall(targetDir: string): Promise<HiddenProjectConfigFile> {
@@ -131,48 +87,14 @@ function isInstallBaseChangedError(error: unknown): boolean {
   return error instanceof Error && error.message === INSTALL_BASE_CHANGED_ERROR_MESSAGE;
 }
 
-async function assertInstallBaseStable(params: {
-  installBaseDir: string;
-  expectedRealPath: string;
-}): Promise<void> {
-  const baseStat = await fs.stat(params.installBaseDir);
-  if (!baseStat.isDirectory()) {
-    throw new Error(INSTALL_BASE_CHANGED_ERROR_MESSAGE);
-  }
-  const currentRealPath = await fs.realpath(params.installBaseDir);
-  if (currentRealPath !== params.expectedRealPath) {
-    throw new Error(INSTALL_BASE_CHANGED_ERROR_MESSAGE);
-  }
-}
-
-async function resolveInstallPublishTarget(params: {
-  installBaseDir: string;
-  targetDir: string;
-}): Promise<{ installBaseRealPath: string; canonicalTargetDir: string }> {
-  const installBaseResolved = path.resolve(params.installBaseDir);
-  const targetResolved = path.resolve(params.targetDir);
-  const targetRelativePath = path.relative(installBaseResolved, targetResolved);
-  if (
-    !targetRelativePath ||
-    targetRelativePath === ".." ||
-    targetRelativePath.startsWith(`..${path.sep}`)
-  ) {
-    throw new Error("invalid install target path");
-  }
-  const installBaseRealPath = await fs.realpath(params.installBaseDir);
-  return {
-    installBaseRealPath,
-    canonicalTargetDir: path.join(installBaseRealPath, targetRelativePath),
-  };
-}
-
 export type PackageDirInstallTransaction = {
-  commit(): Promise<void>;
-  rollback(): Promise<void>;
+  commit(assertCurrent?: () => void): Promise<void>;
+  rollback(assertCurrent?: () => void): Promise<void>;
 };
 
 type PackageDirInstallTransactionRequest = {
   assertOwned?: () => void;
+  prepareSettlement?: () => void | Promise<void>;
 };
 
 const PACKAGE_DIR_INSTALL_TRANSACTION = Symbol.for("openclaw.packageDirInstallTransaction");
@@ -183,11 +105,12 @@ const PACKAGE_DIR_INSTALL_TRANSACTION_REQUEST = Symbol.for(
 export function requestDeferredPackageDirInstall<T extends object>(
   params: T,
   assertOwned?: () => void,
+  prepareSettlement?: () => void | Promise<void>,
 ): T {
   Object.defineProperty(params, PACKAGE_DIR_INSTALL_TRANSACTION_REQUEST, {
     configurable: false,
     enumerable: true,
-    value: { assertOwned } satisfies PackageDirInstallTransactionRequest,
+    value: { assertOwned, prepareSettlement } satisfies PackageDirInstallTransactionRequest,
   });
   return params;
 }
@@ -197,7 +120,9 @@ export function copyPackageDirInstallTransactionRequest<T extends object>(
   target: T,
 ): T {
   const request = resolvePackageDirInstallTransactionRequest(source);
-  return request ? requestDeferredPackageDirInstall(target, request.assertOwned) : target;
+  return request
+    ? requestDeferredPackageDirInstall(target, request.assertOwned, request.prepareSettlement)
+    : target;
 }
 
 function resolvePackageDirInstallTransactionRequest(
@@ -210,6 +135,18 @@ function resolvePackageDirInstallTransactionRequest(
   )[PACKAGE_DIR_INSTALL_TRANSACTION_REQUEST];
 }
 
+function attachPackageDirInstallTransaction<T extends object>(
+  result: T,
+  transaction: PackageDirInstallTransaction,
+): T {
+  Object.defineProperty(result, PACKAGE_DIR_INSTALL_TRANSACTION, {
+    configurable: false,
+    enumerable: true,
+    value: transaction,
+  });
+  return result;
+}
+
 export function resolvePackageDirInstallTransaction(
   result: object,
 ): PackageDirInstallTransaction | undefined {
@@ -218,11 +155,6 @@ export function resolvePackageDirInstallTransaction(
   ];
 }
 
-/**
- * Publishes a copied package or a privately prepared package directory into its install target.
- * Update mode backs up the existing target, runs optional validation hooks,
- * and rolls back when copy, dependency install, or validation fails.
- */
 export async function installPackageDir<
   TAfterInstallFailure extends InstallPackageDirFailure = InstallPackageDirFailure,
 >(params: {
@@ -237,6 +169,8 @@ export async function installPackageDir<
   };
   copyErrorPrefix: string;
   hasDeps: boolean;
+  prepareOnly?: boolean;
+  publishDependenciesOnly?: boolean;
   omitOpenClawHostDependency?: boolean;
   sourceHardlinks?: InstallSourceHardlinks;
   depsLogMessage: string;
@@ -244,19 +178,41 @@ export async function installPackageDir<
   afterInstall?: (installedDir: string) => Promise<InstallPackageDirSuccess | TAfterInstallFailure>;
   afterBackup?: (backupDir: string) => Promise<InstallPackageDirSuccess | TAfterInstallFailure>;
   beforePersistentApply?: () => void;
-  /** Remote owners answer before displacement/publication; local checks still run at the mutation. */
   authorizeMutation?: () => Promise<void>;
+  requireExistingTarget?: boolean;
 }): Promise<InstallPackageDirSuccess | InstallPackageDirFailure | TAfterInstallFailure> {
   const transactionRequest = resolvePackageDirInstallTransactionRequest(params);
   const deferCommit = transactionRequest !== undefined;
-  // A retry cannot revive a refused transaction or borrow a successor's lease.
-  // Publication-only cancellation remains separate so the owner can still roll back.
-  const assertOwned = retainMutationAuthority(transactionRequest?.assertOwned ?? (() => {}));
-  params.logger?.info?.(`Installing to ${params.targetDir}…`);
+  const originalAssertOwned = transactionRequest?.assertOwned;
+  const originalPrepareSettlement = transactionRequest?.prepareSettlement;
+  let settlementRefusal: { error: unknown } | undefined;
+  const assertOwned = retainMutationAuthority(() => {
+    if (settlementRefusal) {
+      throw settlementRefusal.error;
+    }
+    originalAssertOwned?.();
+  });
+  const prepareSettlement = async () => {
+    assertOwned();
+    try {
+      await originalPrepareSettlement?.();
+      assertOwned();
+    } catch (error) {
+      settlementRefusal = { error };
+      throw error;
+    }
+  };
+  const assertSettlementOwned = retainMutationAuthority((assertCurrent?: () => void) => {
+    assertOwned();
+    assertCurrent?.();
+  });
+  params.logger?.info?.(terminalText`Installing to ${params.targetDir}…`);
   const installBaseDir = path.dirname(params.targetDir);
   let initialInstallBaseRealPath: string;
   try {
-    await fs.mkdir(installBaseDir, { recursive: true });
+    if (!params.publishDependenciesOnly) {
+      await fs.mkdir(installBaseDir, { recursive: true });
+    }
     initialInstallBaseRealPath = await fs.realpath(installBaseDir);
     await assertCanonicalPathWithinBase({
       baseDir: installBaseDir,
@@ -286,7 +242,6 @@ export async function installPackageDir<
   const baseIdentity = await readDirectoryIdentity(installBaseRealPath);
   const assertDirectoryIdentity = (directory: string, identity: { dev: bigint; ino: bigint }) => {
     try {
-      // Publication receipts survive relocation into rollback quarantine.
       assertDirectoryIdentitySync(directory, { dev: identity.dev, ino: identity.ino });
     } catch (error) {
       if (error instanceof FsSafeError && error.category === "policy") {
@@ -295,8 +250,8 @@ export async function installPackageDir<
       throw error;
     }
   };
-  const assertRollbackOwned = () => {
-    assertOwned();
+  const assertRollbackOwned = (assertCurrent: () => void = assertOwned) => {
+    assertCurrent();
     assertDirectoryIdentity(installBaseRealPath, baseIdentity);
   };
   const assertPersistentApply = retainMutationAuthority(() => {
@@ -334,62 +289,35 @@ export async function installPackageDir<
     }
   };
   let stageDir: string | null = null;
+  let originalIdentity: Awaited<ReturnType<typeof readDirectoryIdentity>> | undefined;
   const published: {
     backup: MovePathPublicationReceipt | null;
     install: MovePathPublicationReceipt | null;
     restore: MovePathPublicationReceipt | null;
   } = { backup: null, install: null, restore: null };
   const sourceHardlinks = params.sourceHardlinks === "package-manager" ? "allow" : "reject";
-  const assertInstallBase = () =>
-    assertInstallBaseStable({ installBaseDir, expectedRealPath: installBaseRealPath });
-  const publish = async (from: string, to: string, kind: "backup" | "install") => {
-    await assertInstallBase();
-    // Displacement and publication require the same final ownership check.
-    if (params.authorizeMutation) {
-      await params.authorizeMutation();
-    }
-    await movePathWithCopyFallback({
-      assertBeforeMutation: assertPersistentApply,
-      onDestinationPublished: (receipt) => {
-        published[kind] = receipt;
-      },
-      from,
-      sourceHardlinks,
-      to,
-    });
-  };
-  const discardBackup = async (assertOwner: () => void) => {
-    if (published.backup) {
-      await removeInstallTree({
-        directory: published.backup.path,
-        identity: published.backup,
-        assertOwner,
-        bestEffort: true,
-      });
-    }
-  };
+  const warn = (message: string) => params.logger?.warn?.(message);
   let quarantine:
     | { directory: string; identity: Awaited<ReturnType<typeof readDirectoryIdentity>> }
     | undefined;
-  const rollback = async () => {
+  const rollback = async (assertCurrent: () => void = assertOwned) => {
     const installedIdentity = published.install;
     if (installedIdentity) {
-      assertRollbackOwned();
+      assertRollbackOwned(assertCurrent);
       if (published.backup && !published.restore) {
         assertDirectoryIdentity(published.backup.path, published.backup);
       }
       if (!quarantine) {
         const directory = await fs.mkdtemp(
-          path.join(installBaseRealPath, ".openclaw-install-rollback-"),
+          path.join(installBaseRealPath, `${INSTALL_TRANSACTION_DIR_PREFIX}rollback-`),
         );
         const identity = await readDirectoryIdentity(directory);
         try {
+          await prepareSettlement();
+          assertRollbackOwned(assertCurrent);
           assertDirectoryIdentity(directory, identity);
           assertDirectoryIdentity(canonicalTargetDir, installedIdentity);
-          // Detach atomically before any recursive deletion. Copy fallback would still
-          // clean the shared source after ownership can close, so it is forbidden here.
-          assertRollbackOwned();
-          fsSync.renameSync(canonicalTargetDir, path.join(directory, "package"));
+          await fs.rename(canonicalTargetDir, path.join(directory, "package"));
           quarantine = { directory, identity };
         } catch (error) {
           await fs.rmdir(directory).catch(() => undefined);
@@ -400,12 +328,10 @@ export async function installPackageDir<
       await removeInstallTree({
         directory: path.join(detached.directory, "package"),
         identity: installedIdentity,
-        // Detachment transferred this object into private cleanup custody. Its
-        // original identities remain required even when the update lease closes.
         assertOwner: () => assertDirectoryIdentity(detached.directory, detached.identity),
       });
     }
-    await restoreBackup();
+    await restoreBackup(assertCurrent);
     if (quarantine) {
       await removeInstallTree({
         directory: quarantine.directory,
@@ -417,6 +343,10 @@ export async function installPackageDir<
     published.install = null;
   };
   const fail = async (error: string, cause?: unknown) => {
+    const heldFileHint =
+      hasErrnoCode(cause, "EBUSY") || hasErrnoCode(cause, "EPERM")
+        ? ". Files may be held by another process; stop the Gateway and retry this update."
+        : "";
     const installBaseChanged = isInstallBaseChangedError(cause);
     let restoreError: string | undefined;
     if (installBaseChanged) {
@@ -438,46 +368,77 @@ export async function installPackageDir<
         `install was published at ${published.install.path}; recovery incomplete`,
       published.backup && `backup recovery path: ${published.backup.path}`,
     ].filter(Boolean);
+    const recoveryIncomplete = Boolean(restoreError || published.install || published.backup);
     return {
       ok: false as const,
-      error: [error, ...recovery].join("; "),
+      error: [error + heldFileHint, ...recovery].join("; "),
+      ...(recoveryIncomplete ? { recoveryIncomplete: true } : {}),
     };
   };
-  const restoreBackup = async (): Promise<void> => {
+  const restoreBackup = async (assertCurrent: () => void = assertOwned): Promise<void> => {
     if (!published.backup) {
       return;
     }
     const restoring = published.backup;
     try {
+      await prepareSettlement();
+      assertRollbackOwned(assertCurrent);
+      if (!published.restore && fsSync.lstatSync(canonicalTargetDir, { throwIfNoEntry: false })) {
+        if (!originalIdentity) {
+          throw new Error(`install target changed during rollback: ${canonicalTargetDir}`);
+        }
+        const original = originalIdentity;
+        await fs.cp(restoring.path, canonicalTargetDir, {
+          recursive: true,
+          verbatimSymlinks: true,
+          force: false,
+          mode: fsSync.constants.COPYFILE_EXCL,
+          filter: (source, destination) => {
+            assertRollbackOwned(assertCurrent);
+            assertDirectoryIdentity(restoring.path, restoring);
+            assertDirectoryIdentity(canonicalTargetDir, original);
+            const existing = fsSync.lstatSync(destination, { throwIfNoEntry: false });
+            const sourceStat = fsSync.lstatSync(source);
+            if (
+              existing &&
+              (existing.isDirectory() !== sourceStat.isDirectory() ||
+                existing.isSymbolicLink() !== sourceStat.isSymbolicLink())
+            ) {
+              throw new Error(`install entry changed during rollback: ${destination}`);
+            }
+            return !existing || existing.isDirectory();
+          },
+        });
+        published.restore = { path: canonicalTargetDir, ...original };
+      }
       if (published.restore) {
-        // A prior attempt restored the target; retry only its remaining backup cleanup.
         const restored = published.restore;
         await removeInstallTree({
           directory: restoring.path,
           identity: restoring,
           assertOwner: () => {
             assertDirectoryIdentity(canonicalTargetDir, restored);
-            assertRollbackOwned();
+            assertRollbackOwned(assertCurrent);
           },
         });
       } else {
-        await movePathWithCopyFallback({
+        await movePackageRoot(restoring.path, canonicalTargetDir, {
+          operation: "plugin restore",
           assertBeforeRename: () => {
             assertDirectoryIdentity(restoring.path, restoring);
             if (fsSync.lstatSync(canonicalTargetDir, { throwIfNoEntry: false })) {
               throw new Error(`install target changed during rollback: ${canonicalTargetDir}`);
             }
           },
-          assertBeforeMutation: () => {
+          assertCaller: () => {
             assertDirectoryIdentity(restoring.path, restoring);
-            assertRollbackOwned();
+            assertRollbackOwned(assertCurrent);
           },
-          onDestinationPublished: (receipt) => {
+          onPublished: (receipt) => {
             published.restore = receipt;
           },
-          from: restoring.path,
           sourceHardlinks,
-          to: canonicalTargetDir,
+          warn,
         });
       }
       published.backup = null;
@@ -488,21 +449,6 @@ export async function installPackageDir<
       throw new Error(`${String(error)}; ${recovery}`, { cause: error });
     }
   };
-  const validate = async (
-    run: () => Promise<InstallPackageDirSuccess | TAfterInstallFailure>,
-    label: string,
-  ) => {
-    try {
-      const result = await run();
-      if (!result.ok) {
-        const failed = await fail(result.error);
-        return { ...result, error: failed.error };
-      }
-      return null;
-    } catch (error) {
-      return await fail(`${label} validation failed: ${String(error)}`, error);
-    }
-  };
 
   try {
     await assertCanonicalPathWithinBase({
@@ -510,15 +456,18 @@ export async function installPackageDir<
       candidatePath: canonicalTargetDir,
       boundaryLabel: "install directory",
     });
-    stageDir = await fs.mkdtemp(path.join(installBaseRealPath, ".openclaw-install-stage-"));
+    stageDir = await fs.mkdtemp(
+      path.join(
+        params.publishDependenciesOnly ? path.dirname(installBaseRealPath) : installBaseRealPath,
+        `${INSTALL_TRANSACTION_DIR_PREFIX}stage-`,
+      ),
+    );
     if (params.sourceDir !== undefined) {
       await withInstallActivity(params.logger, "files", () =>
         fs.cp(params.sourceDir!, stageDir!, {
           recursive: true,
-          // Keep relative symlinks relative to the staged copy. Node's default
-          // rewrites them toward the source tree, which makes valid vendored
-          // package links look like install-root escapes during post-copy scans.
           verbatimSymlinks: true,
+          filter: copyWindowsJunction,
         }),
       );
     }
@@ -549,11 +498,6 @@ export async function installPackageDir<
           async () => {
             try {
               return await runCommandWithTimeout(
-                // Plugins install into isolated directories, so omitting peer deps can strip
-                // runtime requirements that npm would otherwise materialize for the package.
-                // Verified on Blacksmith Ubuntu/Node 24/npm 11: `--silent` can make npm fail
-                // with empty stdout/stderr for bad specs like `workspace:^`; `--loglevel=error`
-                // stays quiet on success while preserving the actionable npm failure text.
                 resolveNpmCommand(
                   createSafeNpmInstallArgs({
                     ignoreWorkspaces: true,
@@ -592,14 +536,33 @@ export async function installPackageDir<
   }
 
   if (params.afterInstall) {
-    const failure = await validate(() => params.afterInstall!(stageDir!), "post-install");
-    if (failure) {
-      return failure;
+    try {
+      const postInstallResult = await params.afterInstall(stageDir);
+      if (!postInstallResult.ok) {
+        const failed = await fail(postInstallResult.error);
+        return { ...postInstallResult, ...failed };
+      }
+    } catch (err) {
+      return await fail(`post-install validation failed: ${String(err)}`, err);
     }
   }
 
-  if (params.mode === "update" && (await pathExists(canonicalTargetDir))) {
-    const backupRoot = path.join(installBaseRealPath, ".openclaw-install-backups");
+  if (params.prepareOnly) {
+    try {
+      await fs.rm(stageDir, { recursive: true, force: true });
+      stageDir = null;
+      return { ok: true };
+    } catch (error) {
+      return await fail(`prepared package cleanup failed: ${String(error)}`, error);
+    }
+  }
+
+  const hasUpdateTarget = params.mode === "update" && (await pathExists(canonicalTargetDir));
+  if (params.requireExistingTarget && !hasUpdateTarget) {
+    return await fail(`${params.copyErrorPrefix}: required update target disappeared`);
+  }
+  if (hasUpdateTarget) {
+    const backupRoot = path.join(installBaseRealPath, `${INSTALL_TRANSACTION_DIR_PREFIX}backups`);
     const backupPath = path.join(
       backupRoot,
       `${path.basename(canonicalTargetDir)}-${randomUUID()}`,
@@ -611,23 +574,64 @@ export async function installPackageDir<
         candidatePath: backupPath,
         boundaryLabel: "install directory",
       });
-      await publish(canonicalTargetDir, backupPath, "backup");
+      await assertInstallBaseStable({
+        installBaseDir,
+        expectedRealPath: installBaseRealPath,
+      });
+      if (params.authorizeMutation) {
+        await params.authorizeMutation();
+      }
+      originalIdentity = await readDirectoryIdentity(canonicalTargetDir);
+      await movePackageRoot(canonicalTargetDir, backupPath, {
+        operation: "plugin backup",
+        assertCaller: assertPersistentApply,
+        onPublished: (receipt) => {
+          published.backup = receipt;
+        },
+        sourceHardlinks,
+        warn,
+      });
+      originalIdentity = undefined;
     } catch (err) {
       return await fail(`${params.copyErrorPrefix}: ${String(err)}`, err);
     }
   }
 
   if (published.backup && params.afterBackup) {
-    // Validate the moved original, not its former path: new path-based writes now
-    // reach the replacement, while a refusal can still restore the original tree.
-    const failure = await validate(() => params.afterBackup!(published.backup!.path), "backup");
-    if (failure) {
-      return failure;
+    try {
+      const backupResult = await params.afterBackup(published.backup.path);
+      if (!backupResult.ok) {
+        const failed = await fail(backupResult.error);
+        return { ...backupResult, ...failed };
+      }
+    } catch (err) {
+      return await fail(`backup validation failed: ${String(err)}`, err);
     }
   }
 
   try {
-    await publish(stageDir, canonicalTargetDir, "install");
+    await assertInstallBaseStable({
+      installBaseDir,
+      expectedRealPath: installBaseRealPath,
+    });
+    if (params.authorizeMutation) {
+      await params.authorizeMutation();
+    }
+    const publication = params.publishDependenciesOnly
+      ? path.join(stageDir, "node_modules")
+      : stageDir;
+    await movePackageRoot(publication, canonicalTargetDir, {
+      operation: "plugin install",
+      assertCaller: assertPersistentApply,
+      onPublished: (receipt) => {
+        published.install = receipt;
+      },
+      sourceHardlinks,
+      warn,
+    });
+    if (params.publishDependenciesOnly) {
+      await fs.rm(stageDir, { recursive: true, force: true });
+    }
     stageDir = null;
   } catch (err) {
     return await fail(`${params.copyErrorPrefix}: ${String(err)}`, err);
@@ -635,25 +639,41 @@ export async function installPackageDir<
 
   if (published.backup) {
     try {
-      await assertInstallBase();
+      await assertInstallBaseStable({
+        installBaseDir,
+        expectedRealPath: installBaseRealPath,
+      });
     } catch (err) {
       if (isInstallBaseChangedError(err)) {
         params.logger?.warn?.(INSTALL_BASE_CHANGED_BACKUP_WARNING);
       }
+      if (deferCommit) {
+        return await fail(`${params.copyErrorPrefix}: ${String(err)}`, err);
+      }
       published.backup = null;
     }
   }
+  if (published.backup && !deferCommit) {
+    await removeInstallTree({
+      directory: published.backup.path,
+      identity: published.backup,
+      assertOwner: assertPersistentApply,
+      bestEffort: true,
+    });
+  }
   if (!deferCommit) {
-    await discardBackup(assertPersistentApply);
     return { ok: true };
   }
   let settlement: Promise<void> | undefined;
-  const settle = (apply: () => Promise<void>) => {
-    // Share in-flight settlement, but retain rollback progress when an I/O failure needs a retry.
+  const settle = (
+    apply: (assertCurrent: () => void) => Promise<void>,
+    settlementAssertCurrent?: () => void,
+  ) => {
     settlement ??= Promise.resolve()
       .then(() => {
-        assertOwned();
-        return apply();
+        const assertCurrent = () => assertSettlementOwned(settlementAssertCurrent);
+        assertCurrent();
+        return apply(assertCurrent);
       })
       .catch((error: unknown) => {
         settlement = undefined;
@@ -661,23 +681,27 @@ export async function installPackageDir<
       });
     return settlement;
   };
-  return Object.defineProperty(
-    { ok: true } satisfies InstallPackageDirSuccess,
-    PACKAGE_DIR_INSTALL_TRANSACTION,
+  return attachPackageDirInstallTransaction(
+    { ok: true },
     {
-      configurable: false,
-      enumerable: true,
-      value: {
-        commit: () =>
-          settle(async () => {
-            if (quarantine) {
-              throw new Error("cannot commit an install after rollback has started");
-            }
-            assertOwned();
-            await discardBackup(assertRollbackOwned);
-          }),
-        rollback: () => settle(rollback),
-      } satisfies PackageDirInstallTransaction,
+      commit: (assertCurrent) =>
+        settle(async (assertOwner) => {
+          if (quarantine) {
+            throw new Error("cannot commit an install after rollback has started");
+          }
+          assertOwner();
+          if (published.backup) {
+            await prepareSettlement();
+            assertOwner();
+            await removeInstallTree({
+              directory: published.backup.path,
+              identity: published.backup,
+              assertOwner: () => assertRollbackOwned(assertOwner),
+              bestEffort: true,
+            });
+          }
+        }, assertCurrent),
+      rollback: (assertCurrent) => settle(rollback, assertCurrent),
     },
   );
 }

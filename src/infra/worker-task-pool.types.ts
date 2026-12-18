@@ -11,15 +11,15 @@ export type {
   WorkerTaskOptions,
   WorkerTaskResponse,
   OwnedWorkerTaskOptions,
-  RetainedWorkerTask,
 } from "@openclaw/worker-runtime";
 
 export type WorkerTaskPoolOptions<Output> = RuntimePoolOptions<Output> & {
-  /** Class sizing takes precedence; maxWorkers may retain an older host's SDK fallback. */
   workerClass?: WorkerPoolClass;
 };
 
 export type WorkerTaskPoolOwnerOptions = RuntimeOwnerOptions & {
+  databaseAccess?: "read-only";
+  dedicated?: true;
   nativeSource?: RetainedNativeWorkerSource;
   nativeResource?: NativeWorkerResourceDescriptor;
 };

@@ -12,6 +12,7 @@ import {
   isCandidateAdmissionContextCovered,
 } from "./schema-preflight.js";
 import { UpdatePreMutationError } from "./shared.js";
+import { readUpdateChannelConfig } from "./update-command-config.js";
 import {
   formatUpdateAncestryBlockMessage,
   resolveForegroundUpdateAdmission,
@@ -20,9 +21,13 @@ import {
   captureOwnedManagedUpdatePreflightContext,
   resolveOwnedManagedUpdatePreflightEnv,
 } from "./update-command-managed-context.js";
-import { collectServiceInspectionFailureFacts } from "./update-command-result.js";
 import type { ManagedServiceRootRedirect } from "./update-command-service-context-types.js";
-import { GatewayServiceUpdateOwnershipError } from "./update-command-service-plan.js";
+import { withOwnedManagedUpdateEnv } from "./update-command-service-env.js";
+import {
+  collectServiceInspectionFailureFacts,
+  GatewayServiceUpdateOwnershipError,
+} from "./update-command-service-plan.js";
+import { inspectGatewayArtifactConsumer } from "./update-command-service-revalidation.js";
 import {
   maybeStopManagedServiceBeforeMutableUpdate,
   type PreManagedServiceStop,
@@ -31,6 +36,7 @@ import {
 type UpdateManagedServiceInspectionParams = {
   roots: readonly string[];
   updateInstallKind: "package" | "git";
+  packageAlreadyCurrent?: boolean;
   shouldRestart: boolean;
   jsonMode: boolean;
   timeoutMs: number;
@@ -50,7 +56,6 @@ function managedServicePreflightError(code: Parameters<typeof createUpdatePrefli
   return new UpdatePreMutationError("managed-service-preflight", failure.message, failure);
 }
 
-/** The installed process owns ancestry and coordination inspection before candidate code runs. */
 export async function inspectUpdateManagedServices(params: UpdateManagedServiceInspectionParams) {
   return await withCommandProcessScope(() => inspectUpdateManagedServicesInScope(params));
 }
@@ -96,6 +101,19 @@ async function inspectUpdateManagedServicesInScope(params: UpdateManagedServiceI
             collectServiceInspectionFailureFacts(inspected.serviceUpdateVerdict),
         },
       );
+    }
+    if (
+      params.updateInstallKind === "package" &&
+      !params.packageAlreadyCurrent &&
+      inspected.serviceUpdateVerdict?.kind === "unavailable"
+    ) {
+      await inspectGatewayArtifactConsumer({
+        roots: params.roots,
+        env: process.env,
+        timeoutMs: params.timeoutMs,
+        assertCurrent: params.assertCurrent ?? (() => {}),
+        verdict: inspected.serviceUpdateVerdict,
+      });
     }
     if (
       foreground &&
@@ -146,14 +164,21 @@ export async function inspectUpdateDatabaseContexts(
     const configValidation = params.candidateAdmissionChecks?.includes("config")
       ? ("candidate" as const)
       : undefined;
+    const legacyConfigPlan =
+      params.legacyConfigPlan ??
+      (params.packageAlreadyCurrent
+        ? await withOwnedManagedUpdateEnv(
+            inspected.managedEnv ?? process.env,
+            async () => (await readUpdateChannelConfig(true)).legacyConfigPlan,
+          )
+        : undefined);
     const managed = await captureOwnedManagedUpdatePreflightContext({
       stopState: inspected.service,
       processEnv: process.env,
       invocationCwd: params.invocationCwd,
-      legacyConfigPlan: params.legacyConfigPlan,
+      legacyConfigPlan,
       configValidation,
     });
-    // Redirected package replacement does not own the invoking installation's stores.
     const contexts = params.managedServiceRootRedirect
       ? []
       : [
@@ -161,7 +186,7 @@ export async function inspectUpdateDatabaseContexts(
             legacyConfigPlan:
               params.callerLegacyConfigPlan?.snapshot.path === resolveConfigPath()
                 ? params.callerLegacyConfigPlan
-                : params.legacyConfigPlan,
+                : legacyConfigPlan,
             configValidation,
           }),
         ];
@@ -176,7 +201,6 @@ export async function inspectUpdateDatabaseContexts(
   });
 }
 
-/** Check target schema support; native service effects validate their own authority. */
 export async function revalidateUpdateDatabaseContexts(
   params: Omit<Parameters<typeof inspectUpdateDatabaseContexts>[0], "roots" | "expectedServices">,
   admission: Awaited<ReturnType<typeof inspectUpdateDatabaseContexts>> | undefined,

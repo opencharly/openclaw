@@ -1,18 +1,17 @@
-// Subagent list tests cover active/recent formatting, usage summaries, and
-// stale-run filtering for the user-visible subagent status command.
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearRuntimeConfigSnapshot, setRuntimeConfigSnapshot } from "../../../config/config.js";
 import { replaceSessionEntry } from "../../../config/sessions/session-accessor.js";
-import { withIncognitoSessionBinding } from "../../../config/sessions/session-incognito-binding.js";
-import type { SessionEntry } from "../../../config/sessions/types.js";
+import { memorySessionActorOwners } from "../../../config/sessions/session-actor-memory-owner.js";
+import { SESSION_TOTAL_TOKENS_VERSION, type SessionEntry } from "../../../config/sessions/types.js";
 import type { OpenClawConfig } from "../../../config/types.openclaw.js";
-import { captureOpenClawAgentDatabaseExecution } from "../../../state/openclaw-agent-execution.js";
+import { resolveIncognitoOpenClawAgentSqlitePath } from "../../../state/openclaw-agent-db.paths.js";
 import { withEnvAsync } from "../../../test-utils/env.js";
 import { withOpenClawTestState } from "../../../test-utils/openclaw-test-state.js";
 import { cleanupSessionStateForTest } from "../../../test-utils/session-state-cleanup.js";
+import { createSubagentRunRecord } from "../../subagent-test-fixtures.test-helpers.js";
 import { SUBAGENT_ENDED_REASON_KILLED } from "./subagent-lifecycle-events.js";
 import { buildSubagentListForTests as buildSubagentList } from "./subagent-list.test-support.js";
 import {
@@ -20,12 +19,6 @@ import {
   resetSubagentRegistryForTests,
 } from "./subagent-registry.test-helpers.js";
 import type { SubagentRunRecord } from "./subagent-registry.types.js";
-
-// Capacity under incognito is a P12 prerequisite; this contract needs two actors and durable storage.
-vi.mock("../../../infra/worker-pool-sizing.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../infra/worker-pool-sizing.js")>()),
-  resolveSqliteBrokerWorkerCount: () => 4,
-}));
 
 let testWorkspaceDir = os.tmpdir();
 
@@ -53,32 +46,25 @@ afterEach(() => {
 });
 
 describe("buildSubagentList", () => {
-  it("enriches mixed children from their captured actors and recorded durable owners", async () => {
+  it("enriches unbound mixed children from memory and recorded durable owners", async () => {
     await withOpenClawTestState({ scenario: "minimal" }, async (state) => {
       setRuntimeConfigSnapshot({});
-      const authority = { assertCurrent() {} };
-      const actors = await Promise.all(
-        ["main", "research"].map((agentId) =>
-          captureOpenClawAgentDatabaseExecution({
-            kind: "ephemeral",
-            agentId,
-            env: state.env,
-            authority,
-          }),
-        ),
+      const authority = { assertCurrent() {}, authorize() {} };
+      const owners = ["main", "research"].map((agentId) =>
+        memorySessionActorOwners.get({
+          agentId,
+          path: resolveIncognitoOpenClawAgentSqlitePath({ agentId, env: state.env }),
+        }),
       );
       const now = Date.now();
       const runs: SubagentRunRecord[] = [];
       try {
-        for (const actor of actors) {
-          if (!actor) {
-            throw new Error("Expected test-owned incognito actor");
-          }
+        for (const owner of owners) {
           for (const incognito of [false, true]) {
             const childSessionKey = incognito
-              ? `agent:${actor.agentId}:subagent:incognito-list`
+              ? `agent:${owner.agentId}:subagent:incognito-list`
               : "global";
-            const runId = `${actor.agentId}-${incognito ? "private" : "durable"}`;
+            const runId = `${owner.agentId}-${incognito ? "private" : "durable"}`;
             const entry: SessionEntry = {
               sessionId: runId,
               lifecycleRevision: runId,
@@ -87,20 +73,36 @@ describe("buildSubagentList", () => {
               ...(incognito ? { incognito: true } : {}),
             };
             if (incognito) {
-              await actor.sessions.create(authority, { sessionKey: childSessionKey, entry });
+              const actor = await owner.acquire(
+                { database: owner.identity, sessionKey: childSessionKey },
+                { assertCurrent() {}, assertReadable() {} },
+              );
+              try {
+                expect(
+                  (
+                    await actor.storage!.mutate(
+                      { type: "session.entry.create", input: { entry } },
+                      authority,
+                    )
+                  ).kind,
+                ).toBe("committed");
+              } finally {
+                await actor.release();
+              }
             } else {
               await replaceSessionEntry(
-                { agentId: actor.agentId, sessionKey: childSessionKey },
+                { agentId: owner.agentId, sessionKey: childSessionKey },
                 entry,
               );
             }
             runs.push({
               runId,
               childSessionKey,
-              childAgentId: actor.agentId,
+              childAgentId: owner.agentId,
               requesterSessionKey: "agent:main:main",
               requesterDisplayKey: "main",
               task: runId,
+              model: "openai/fallback",
               cleanup: "keep",
               createdAt: now,
               execution: { status: "running", startedAt: now },
@@ -114,13 +116,12 @@ describe("buildSubagentList", () => {
           childSessionKey: "agent:missing:subagent:incognito-list",
           model: "openai/fallback",
         });
-        const actor = actors[0]!;
-        if (!actor) {
-          throw new Error("Expected the main actor");
-        }
-        const list = await withIncognitoSessionBinding({ actor }, () =>
-          buildSubagentList({ cfg: {}, runs, recentMinutes: 30, readSnapshot: new Map() }),
-        );
+        const list = await buildSubagentList({
+          cfg: {},
+          runs,
+          recentMinutes: 30,
+          readSnapshot: new Map(),
+        });
         expect(new Map(list.active.map((entry) => [entry.runId, entry.model]))).toEqual(
           new Map([
             ["main-durable", "openai/main-durable"],
@@ -130,19 +131,20 @@ describe("buildSubagentList", () => {
             ["missing-private", "openai/fallback"],
           ]),
         );
-        expect(captureOpenClawAgentDatabaseExecution.listIncognito(state.env)).toHaveLength(2);
-        await actor.close();
-        await expect(
-          withIncognitoSessionBinding({ actor }, () =>
-            buildSubagentList({ cfg: {}, runs, recentMinutes: 30, readSnapshot: new Map() }),
-          ),
-        ).rejects.toThrow();
-      } finally {
-        await Promise.all(
-          actors.map(async (actor) => {
-            await actor?.close();
-          }),
+        owners[0]!.closeSession("agent:main:subagent:incognito-list");
+        const closed = await buildSubagentList({
+          cfg: {},
+          runs,
+          recentMinutes: 30,
+          readSnapshot: new Map(),
+        });
+        expect(closed.active.find((entry) => entry.runId === "main-private")?.model).toBe(
+          "openai/fallback",
         );
+      } finally {
+        for (const owner of owners) {
+          memorySessionActorOwners.closeDatabase(owner);
+        }
       }
     });
   });
@@ -329,7 +331,7 @@ describe("buildSubagentList", () => {
             outputTokens: 1000,
             totalTokens: 197000,
             totalTokensFresh: true,
-            totalTokensVersion: 1,
+            totalTokensVersion: SESSION_TOTAL_TOKENS_VERSION,
             model: "demo/runtime-model",
           },
         );
@@ -361,7 +363,7 @@ describe("buildSubagentList", () => {
             status: "queued",
             totalTokens: 197000,
           });
-          expect(list.active[0]?.line).toContain("prompt/cache 197k");
+          expect(list.active[0]?.line).toContain("context 197k");
           expect(list.active[0]?.line).toMatch(/tokens 1(\.0)?k \(in 12 \/ out 1(\.0)?k\)/);
           expect(list.active[0]?.line).not.toContain("1k io");
           const unrelatedParses = parse.mock.calls.filter(
@@ -404,7 +406,38 @@ describe("buildSubagentList", () => {
     expect(list.active[0]?.line).toContain("review_subagents: Review worker");
   });
 
-  it("shows finished ancestors as done while suspended child results remain available", async () => {
+  it.each(["running", "awaiting delivery", "settled"] as const)(
+    "does not list a self-parented plugin run as its own child: %s",
+    async (state) => {
+      const sessionKey = "agent:main:main";
+      const now = Date.now();
+      const running = state === "running";
+      const run = createSubagentRunRecord({
+        runId: "self-parented",
+        childSessionKey: sessionKey,
+        requesterSessionKey: sessionKey,
+        expectsCompletionMessage: state === "awaiting delivery",
+        execution: {
+          status: running ? "running" : "terminal",
+          startedByPluginId: "fixture",
+          startedAt: now - 1000,
+          endedAt: running ? undefined : now,
+        },
+      });
+      const list = await buildSubagentList({
+        cfg: {},
+        runs: [run],
+        recentMinutes: 30,
+        readSnapshot: new Map([[run.runId, run]]),
+      });
+      expect(running ? list.recent : list.active).toEqual([]);
+      const rows = running ? list.active : list.recent;
+      expect(rows).toMatchObject([{ status: running ? "running" : "done", pendingDescendants: 0 }]);
+      expect(rows[0]?.childSessions).toBeUndefined();
+    },
+  );
+
+  it("shows finished ancestors as done once child delivery is settled", async () => {
     const now = Date.now();
     const parent = {
       runId: "finished-parent",
@@ -418,10 +451,10 @@ describe("buildSubagentList", () => {
     } satisfies SubagentRunRecord;
     const child = {
       ...parent,
-      runId: "suspended-child",
-      childSessionKey: "agent:main:subagent:suspended-child",
+      runId: "delivered-child",
+      childSessionKey: "agent:main:subagent:delivered-child",
       requesterSessionKey: parent.childSessionKey,
-      delivery: { status: "suspended", suspendedAt: now, suspendedReason: "expiry" },
+      delivery: { status: "delivered" },
     } satisfies SubagentRunRecord;
     await addSubagentRunForTests(parent);
     await addSubagentRunForTests(child);
@@ -431,7 +464,7 @@ describe("buildSubagentList", () => {
     expect(finished.active).toEqual([]);
     expect(finished.recent).toMatchObject([
       { runId: parent.runId, status: "done", pendingDescendants: 0 },
-      { runId: child.runId, status: "done", deliveryStatus: "suspended" },
+      { runId: child.runId, status: "done", deliveryStatus: "delivered" },
     ]);
     expect(finished.text).not.toContain("waiting on");
 

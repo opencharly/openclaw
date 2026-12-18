@@ -7,6 +7,8 @@ import type {
 } from "../../packages/gateway-client/src/websocket.js";
 import type {
   WorkerConnectParams,
+  WorkerHeartbeatParams,
+  WorkerHeartbeatResult,
   WorkerHelloOk,
   WorkerProtocolCloseReason,
 } from "../../packages/gateway-protocol/src/schema/worker-admission.js";
@@ -46,7 +48,10 @@ export type WorkerConnectionOptions = {
   admissionDeadlineMs?: number;
   requestTimeoutMs?: number;
   createSocket?: (url: string, options: GatewayWebSocketClientOptions) => WebSocket;
+  heartbeatParams?: () => Pick<WorkerHeartbeatParams, "githubGeneration">;
+  onHeartbeat?: (result: WorkerHeartbeatResult, assertCurrent: () => void) => Promise<void>;
   onConnectionFailure?: (error: Error | undefined) => void;
+  onHelloSent?: () => void;
 };
 
 export class WorkerConnectionInterruptedError extends Error {
@@ -57,8 +62,8 @@ export class WorkerConnectionInterruptedError extends Error {
 }
 
 export class WorkerConnectionStoppedError extends Error {
-  constructor(message = "worker connection stopped") {
-    super(message);
+  constructor() {
+    super("worker connection stopped");
     this.name = "WorkerConnectionStoppedError";
   }
 }
@@ -73,8 +78,6 @@ export class WorkerAdmissionError extends Error {
   }
 }
 
-// One worker admission window; the launch adapter also uses it to cap re-arms
-// within the minted credential's lifetime.
 export const WORKER_ADMISSION_DEADLINE_MS = 120_000;
 
 export class WorkerAdmissionDeadlineExceededError extends Error {
@@ -84,8 +87,6 @@ export class WorkerAdmissionDeadlineExceededError extends Error {
   }
 }
 
-// Only the initial admission boundary can author this result. A reconnect deadline
-// after execution started cannot prove that replaying the turn is safe.
 export const WorkerAdmissionDeadlineResultSchema = workerProtocolObject({
   status: z.literal("not-started"),
   reason: z.literal("admission-deadline"),
@@ -139,7 +140,6 @@ export function formatWorkerConnectionFailure(
     options.connectParams.admission.credential,
     ...(access ? [access.clientId, access.clientSecret] : []),
   ];
-  // Scrub before truncating so a cut credential cannot escape into stderr or IPC.
   for (const credential of credentials) {
     for (const value of [
       credential,

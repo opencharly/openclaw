@@ -1,4 +1,3 @@
-// GPT-Live frameless session, call-creation, and sideband event wire contracts.
 import { randomBytes, randomUUID } from "node:crypto";
 import {
   type RealtimeVoiceAgentConsultTranscriptEntry,
@@ -11,6 +10,7 @@ import { resolveOpenAIRealtimeRequestHeaders } from "./realtime-provider-shared.
 import {
   buildOpenAIQuicksilverBackgroundContext,
   OPENAI_QUICKSILVER_HOST_CONTROL_INSTRUCTIONS,
+  OPENAI_QUICKSILVER_PROGRESS_INSTRUCTIONS,
 } from "./realtime-quicksilver-instructions.js";
 import {
   isOpenAIGptLiveModel,
@@ -91,16 +91,6 @@ type OpenAIQuicksilverSessionUpdate =
 export { parseOpenAIQuicksilverEvent } from "./realtime-quicksilver-events.js";
 export type { OpenAIQuicksilverInboundEvent } from "./realtime-quicksilver-events.js";
 
-class OpenAIQuicksilverCallError extends Error {
-  constructor(
-    message: string,
-    readonly status?: number,
-  ) {
-    super(message);
-    this.name = "OpenAIQuicksilverCallError";
-  }
-}
-
 export function buildOpenAIQuicksilverSession(params: {
   model: string;
   hostControlsInput?: boolean;
@@ -112,12 +102,11 @@ export function buildOpenAIQuicksilverSession(params: {
   const publicApi = isOpenAIGptLiveApiModel(params.model);
   const instructions = [
     params.instructions?.trim(),
+    OPENAI_QUICKSILVER_PROGRESS_INSTRUCTIONS,
     params.hostControlsInput ? OPENAI_QUICKSILVER_HOST_CONTROL_INSTRUCTIONS : undefined,
   ]
     .filter(Boolean)
     .join("\n\n");
-  // Negotiated host-controlled calls receive shared history as background, not
-  // as the new call's own speech. Explicit legacy conversation seeds stay native.
   const initialItems = (params.hostControlsInput ? [] : history).map((item) => ({
     type: "message" as const,
     role: item.role,
@@ -139,7 +128,6 @@ export function buildOpenAIQuicksilverSession(params: {
           )
         : ""),
     audio: { output: { voice: resolveOpenAIQuicksilverVoice(params.model, params.voice) } },
-    // Set at call creation: an attached sideband cannot change existing-call configuration.
     delegation:
       params.hostControlsInput && !publicApi
         ? { type: "client", ack_filler: false }
@@ -152,7 +140,6 @@ export function buildOpenAIQuicksilverSession(params: {
   };
 }
 
-/** Builds the initial WebSocket frame for the selected Live protocol. */
 export function buildOpenAIQuicksilverSessionUpdate(
   params: Parameters<typeof buildOpenAIQuicksilverSession>[0],
 ): OpenAIQuicksilverSessionUpdate {
@@ -244,7 +231,6 @@ function openAIRealtimeAuthHeaders(
   },
   runtime: OpenAIRealtimeHost,
 ): Record<string, string> {
-  // x-oai-attestation is optional and intentionally omitted on unsupported clients.
   return {
     ...resolveOpenAIRealtimeRequestHeaders(runtime, params.baseUrl),
     Authorization: `Bearer ${params.auth.token}`,
@@ -351,7 +337,7 @@ function decodeOpenAIQuicksilverCallId(params: {
   if (isOpenAIQuicksilverCallId(sessionId)) {
     return sessionId;
   }
-  throw new OpenAIQuicksilverCallError(errorMessage);
+  throw new Error(errorMessage);
 }
 
 function describeOpenAIQuicksilverCallError(
@@ -428,8 +414,6 @@ export async function createOpenAIQuicksilverCall(
     },
     runtime,
   );
-  // ChatGPT call creation uses Codex's backend JSON contract; Platform uses multipart.
-  // Both return a call id whose sideband remains on the public /v1/live endpoint.
   const payload = { sdp: params.sdp, session: params.session };
   const requestBody = chatGptCall
     ? { body: JSON.stringify(payload), contentType: "application/json" }
@@ -445,10 +429,6 @@ export async function createOpenAIQuicksilverCall(
     signal: params.signal,
   });
   if (!response.ok) {
-    // Provider failures are untrusted streams. Bound and cancel unread overflow
-    // before retaining the short diagnostic included in the user-facing error.
-    // A truncated prefix can end inside an OAuth identifier. Exact redaction
-    // cannot prove that a partial suffix is safe, so omit provider detail.
     const providerDetail = await readResponseTextPrefix(
       response,
       OPENAI_REALTIME_ERROR_BODY_MAX_BYTES,
@@ -464,18 +444,16 @@ export async function createOpenAIQuicksilverCall(
           ),
           OPENAI_REALTIME_ERROR_DETAIL_MAX_CHARS,
         );
-    throw new OpenAIQuicksilverCallError(
+    throw new Error(
       isGptLive
         ? describeOpenAIQuicksilverCallError(response.status, detail, params.auth)
         : `OpenAI Realtime call creation failed (${response.status})${detail ? `: ${detail}` : ""}`,
-      response.status,
     );
   }
   let gaCallId: string | undefined;
   if (params.gaSideband) {
     try {
       gaCallId = parseOpenAIRealtimeCallLocation(response.headers.get("Location"));
-      // The successful headers allocate a remote resource even if SDP reading fails.
       params.onCallAllocated(gaCallId);
     } catch (error) {
       await response.body?.cancel().catch(() => undefined);
@@ -488,9 +466,8 @@ export async function createOpenAIQuicksilverCall(
     { maxBytes: OPENAI_REALTIME_SDP_ANSWER_MAX_BYTES },
   );
   if (!answerSdp.trim()) {
-    throw new OpenAIQuicksilverCallError(
+    throw new Error(
       `${isGptLive ? "GPT-Live" : "OpenAI Realtime"} call creation returned an empty SDP answer`,
-      response.status,
     );
   }
   if (gaCallId) {
@@ -572,7 +549,6 @@ export function chunkOpenAIQuicksilverAppendText(
   return chunks;
 }
 
-/** Bound completed delegation output while preserving under-limit text byte-for-byte. */
 export function boundOpenAIQuicksilverDelegationResult(text: string): string {
   if (text.length <= OPENAI_QUICKSILVER_DELEGATION_RESULT_MAX_CHARS) {
     return text;

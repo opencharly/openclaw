@@ -1,17 +1,30 @@
-import type { CronJob } from "../types.js";
+import type { CronEventAdmission } from "../event-source.js";
+import type { PluginCommandScheduleHost } from "../plugin-command-schedule.types.js";
+import type { CronJob, CronStoredJob } from "../types.js";
 import type { CronRunReceiptHandle } from "./run-receipt.types.js";
 
 export type CronRunRequestContext = {
   receiptId: string;
   mode: "scheduled" | "force" | "if-enabled" | "on-exit";
   onExitSchedule?: { kind: "on-exit"; command: string; cwd?: string };
+  event?: CronEventAdmission;
 };
 
-export type CronQueuedRun = { job: CronJob; runReceipt: CronRunReceiptHandle };
+export type CronQueuedRun = {
+  job: CronStoredJob;
+  runReceipt: CronRunReceiptHandle;
+  migrationPending?: boolean;
+};
 export type CronSkippedRequest = {
   job?: CronJob;
   runReceipt: CronRunReceiptHandle;
   error: string;
+  eventInvalidated?: true;
+};
+
+export type CronProviderBackoffSnapshot = {
+  allowances: { provider: string; slots: number }[];
+  charges: { receiptId: string; provider?: string }[];
 };
 
 export type CronRunQueueOperations = {
@@ -42,10 +55,21 @@ export type CronRunQueueOperations = {
       nowMs: number;
       defaultAgentId?: string;
       maxConcurrentRuns: number;
+      memoryAllowsExtraRun?: boolean;
+      providerBackoff?: CronProviderBackoffSnapshot;
       requests: CronRunRequestContext[];
       schedulingPaused?: boolean;
+      preparingAgentIds?: string[];
+      busyConversationJobIds?: string[];
+      hostProcessId?: string;
+      pluginCommandHosts?: PluginCommandScheduleHost[];
     };
-    output: { launches: CronQueuedRun[]; skipped: CronSkippedRequest[] };
+    output: {
+      launches: CronQueuedRun[];
+      preparing: CronQueuedRun[];
+      skipped: CronSkippedRequest[];
+      promotedReceiptIds?: string[];
+    };
   };
   "cron.cancelRequests": {
     input: {
@@ -56,5 +80,9 @@ export type CronRunQueueOperations = {
       status?: "skipped" | "superseded";
     };
     output: { skipped: CronSkippedRequest[] };
+  };
+  "cron.reconcileRunSlot": {
+    input: { storeKey: string; jobId: string; receiptId: string; parkProvider?: string };
+    output: { job?: CronStoredJob; runSlot: boolean; stale?: true };
   };
 };

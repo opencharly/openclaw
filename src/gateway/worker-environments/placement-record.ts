@@ -1,4 +1,5 @@
 import { sessionChanges } from "../../sessions/session-row-changes.js";
+import { DEVICE_FOLDER_MANIFEST_REF } from "../../worker/device-folder.js";
 import type { WorkerSessionPlacementState } from "./placement-state.js";
 import type { WorkerWorkspaceResultConflict } from "./workspace-conflicts.js";
 
@@ -111,7 +112,6 @@ type PlacementRecordBase<TurnClaim extends PersistedTurnClaim | null> =
     createdAtMs: number;
     updatedAtMs: number;
     stateChangedAtMs: number;
-    /** Process-local UI projection; deliberately absent from SQLite. */
     workspaceResultConflict?: WorkerWorkspaceResultConflict;
   };
 
@@ -201,9 +201,7 @@ export function reportPlacementTransition(
   try {
     sessionChanges.emit({ agentId: placement.agentId, sessionKey: placement.sessionKey });
     observer?.(placement);
-  } catch {
-    // Reporting cannot overturn the durable placement transition.
-  }
+  } catch {}
 }
 
 export function projectWorkerSessionTurnClaim(
@@ -333,6 +331,12 @@ type ValidatedPlacementRecordShape = {
 export function assertRecordShape(
   record: PlacementRecordShape,
 ): asserts record is ValidatedPlacementRecordShape {
+  if (
+    record.workspaceBaseManifestRef === DEVICE_FOLDER_MANIFEST_REF &&
+    record.executionMode !== "worker-turn"
+  ) {
+    throw new Error("Device-folder placements require OpenClaw worker execution");
+  }
   const terminal = record.state === "reclaimed" || record.state === "failed";
   if (terminal) {
     normalizeNonNegativeInteger(record.terminalAtMs, "terminal timestamp");

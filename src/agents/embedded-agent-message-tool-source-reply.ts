@@ -17,8 +17,40 @@ import { normalizeToolPolicyName } from "./tool-policy.js";
 import { isToolResultError, readToolResultDetails } from "./tool-result-error.js";
 
 const EXPLICIT_MESSAGE_ROUTE_KEYS = ["channel", "target", "to", "channelId", "provider"];
-export function resolveMessageToolSourceReplyFinal(args: unknown): boolean {
-  return (asOptionalRecord(args) ?? {}).final !== false;
+type ToolCallSiblingScope = {
+  assistantMessage?: { content?: readonly unknown[] } | null;
+  toolCallId?: string;
+};
+
+function hasNonMessageSiblingToolCall(scope: ToolCallSiblingScope | undefined): boolean {
+  const content = scope?.assistantMessage?.content;
+  if (!content || !scope?.toolCallId) {
+    return false;
+  }
+  const calls = content
+    .map((block) => asOptionalRecord(block))
+    .filter((call) => call?.type === "toolCall");
+  return (
+    calls.some((call) => call?.name === "message" && call.id === scope.toolCallId) &&
+    calls.some(
+      (call) =>
+        call?.id !== scope.toolCallId &&
+        typeof call?.name === "string" &&
+        normalizeToolPolicyName(call.name) !== "message",
+    )
+  );
+}
+
+export function resolveMessageToolSourceReplyFinal(
+  args: unknown,
+  finalByDefault = true,
+  siblings?: ToolCallSiblingScope,
+): boolean {
+  const request = asOptionalRecord(args);
+  if (request?.final !== undefined) {
+    return request.final !== false;
+  }
+  return finalByDefault && (request?.action !== "send" || !hasNonMessageSiblingToolCall(siblings));
 }
 
 function resultConfirmsCurrentSourceRoute(value: unknown): boolean {
@@ -67,7 +99,6 @@ export function isDeliveredMessagingToolResult(params: {
   const normalizedToolName = normalizeToolPolicyName(params.toolName ?? "message");
   if (normalizedToolName === "conversations_send" || normalizedToolName === "conversations_turn") {
     const status = readToolResultDetails(params.result)?.status;
-    // Waiting for a peer reply can fail after the channel send has succeeded.
     return (
       status === "sent" ||
       (normalizedToolName === "conversations_turn" &&
@@ -111,8 +142,6 @@ export function isDeliveredMessagingToolResult(params: {
   );
 }
 
-// The exported name is retained for SDK consumers; confirmed source routes also
-// qualify in automatic delivery mode.
 export function isDeliveredMessageToolOnlySourceReplyResult(params: {
   sourceReplyDeliveryMode?: SourceReplyDeliveryMode;
   toolName: string;

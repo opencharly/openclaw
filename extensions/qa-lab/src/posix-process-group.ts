@@ -28,7 +28,6 @@ export function inspectLinuxProcessGroup(
     try {
       stats.push(readFileSync(path.join("/proc", entry.name, "stat"), "utf8"));
     } catch (error) {
-      // Exit can race either opening stat (ENOENT) or reading its open fd (ESRCH).
       if (!["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "")) {
         return null;
       }
@@ -43,9 +42,9 @@ export function isQaPosixProcessGroupAlive(
 ) {
   try {
     process.kill(-processGroupId, 0);
-    // Inconclusive snapshots stay alive until the next shutdown check.
     return (
-      process.platform !== "linux" || (inspectLinuxProcessGroupFn(processGroupId)?.alive ?? true)
+      process.platform !== "linux" ||
+      (inspectLinuxProcessGroupFn(processGroupId)?.alive ?? process.kill(-processGroupId, 0))
     );
   } catch (error) {
     return (error as NodeJS.ErrnoException).code !== "ESRCH";

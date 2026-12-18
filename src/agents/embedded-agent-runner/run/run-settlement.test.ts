@@ -158,7 +158,6 @@ async function createSettlementFixture(state: OpenClawTestState) {
           },
           onCommitted: session.recordCommittedCompactionSuccessor,
         });
-        // Unchanged acceptance has no commit callback; the runtime retains its validated row.
         if (!accepted.previousSessionId) {
           session.recordCommittedCompactionSuccessor(accepted);
         }
@@ -188,14 +187,14 @@ async function withSettlementFixture(
 describe("MCP run lifetime", () => {
   it("retires a run-owned transient successor without a durable commit", async () => {
     await withSettlementFixture(async (fixture) => {
-      const { getOrCreateSessionMcpRuntime, unopenedMcpConfig } =
+      const { getOrCreateSessionMcpRuntime, getSessionMcpRuntimeTestManager, unopenedMcpConfig } =
         await import("../../agent-bundle-mcp-manager.test-support.js");
-      const { getSessionMcpRuntimeManagerForTesting, setSessionMcpRuntimeScheduler } =
+      const { setSessionMcpRuntimeScheduler } =
         await import("../../agent-bundle-mcp-manager-api.js");
       const scheduler = createTestGatewayScheduler();
       onTestFinished(() => scheduler.stop());
       await setSessionMcpRuntimeScheduler(scheduler);
-      const manager = getSessionMcpRuntimeManagerForTesting();
+      const manager = getSessionMcpRuntimeTestManager();
       const sessionId = randomUUID();
       fixture.input.runInput.runParams.cleanupBundleMcpOnRunEnd = true;
       fixture.input.compaction.durable = false;
@@ -222,14 +221,14 @@ describe("MCP run lifetime", () => {
 
   it.each([false, true])("retires only run-owned IDs when cleanup is %s", async (cleanup) => {
     await withSettlementFixture(async (fixture) => {
-      const { getOrCreateSessionMcpRuntime, unopenedMcpConfig } =
+      const { getOrCreateSessionMcpRuntime, getSessionMcpRuntimeTestManager, unopenedMcpConfig } =
         await import("../../agent-bundle-mcp-manager.test-support.js");
-      const { getSessionMcpRuntimeManagerForTesting, setSessionMcpRuntimeScheduler } =
+      const { setSessionMcpRuntimeScheduler } =
         await import("../../agent-bundle-mcp-manager-api.js");
       const scheduler = createTestGatewayScheduler();
       onTestFinished(() => scheduler.stop());
       await setSessionMcpRuntimeScheduler(scheduler);
-      const manager = getSessionMcpRuntimeManagerForTesting();
+      const manager = getSessionMcpRuntimeTestManager();
       fixture.input.runInput.runParams.cleanupBundleMcpOnRunEnd = cleanup;
       const create = (sessionId: string) =>
         getOrCreateSessionMcpRuntime({
@@ -267,6 +266,9 @@ describe("settleEmbeddedRun compaction identity", () => {
           fixture.observeIdentity(fixture.stop);
         }
         const accepted = await fixture.accept(randomUUID());
+        if (!accepted.admissionTransition) {
+          throw new Error("missing committed transition");
+        }
         const cleanupFacts: Array<CompactionAccountingFact | undefined> = [];
         fixture.input.runtime.stopRuntimeAuthRefreshTimer = () => {
           cleanupFacts.push(fixture.facts[0]);
@@ -286,6 +288,7 @@ describe("settleEmbeddedRun compaction identity", () => {
           currentContextSnapshot: { tokens: 3_000 },
           previousSessionId: fixture.target.sessionId,
           hostCompactionCommitted: true,
+          admissionTransitions: [accepted.admissionTransition],
           target: {
             ...fixture.target,
             sessionId: accepted.entry.sessionId,
@@ -300,6 +303,40 @@ describe("settleEmbeddedRun compaction identity", () => {
       });
     },
   );
+
+  it("carries every committed transition through settlement and a later zero-count candidate", async () => {
+    await withSettlementFixture(async (fixture) => {
+      const first = await fixture.accept(randomUUID());
+      const second = await fixture.accept(randomUUID());
+      fixture.input.compaction.state.autoCompactionCount = 2;
+      await fixture.settle();
+      const fact = fixture.facts[0];
+      if (fact?.kind !== "durable") {
+        throw new Error("missing durable host fact");
+      }
+      expect(fact.admissionTransitions).toEqual([
+        first.admissionTransition,
+        second.admissionTransition,
+      ]);
+      expect(fact.target.sessionId).toBe(second.entry.sessionId);
+      const accounting = createCommandCompactionAccounting({
+        persistCounts: false,
+        onDurableFact: () => {},
+        refreshSessionEntry: () => {},
+      });
+      const candidate = accounting.beginCandidate();
+      candidate.observe(fact);
+      await candidate.finish(fixture.loadEntry());
+      const following = accounting.beginCandidate();
+      following.observe({ kind: "durable", count: 0, target: fact.target });
+      await following.finish(fixture.loadEntry());
+      expect(accounting.fact?.admissionTransitions).toEqual([
+        first.admissionTransition,
+        second.admissionTransition,
+      ]);
+      expect(accounting.fact?.count).toBe(2);
+    });
+  });
 
   it("carries original writer custody without inventing a rotation or context observation", async () => {
     await withSettlementFixture(async (fixture) => {

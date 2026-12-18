@@ -41,7 +41,7 @@ metadata precedence does not change MIME detection when media bytes are loaded o
 
 - Input: local file path **or** HTTP(S) URL.
 - Flow: load into a buffer, detect media kind, then build the outbound payload per kind:
-  - **Images:** optimized to fit under `channels.whatsapp.mediaMaxMb` (default 50MB). Opaque images are recompressed to JPEG (default side ladder starts at 2048px, descending on repeated size misses); images with transparency are kept as PNG. If the source is already an acceptable JPEG/PNG/WebP within the size and side-length budget, the original bytes are preserved unchanged instead of being recompressed, even when a stale `.heic` or `.heif` filename remains after conversion. GIFs and animated WebP images retain their original bytes; images exceeding byte caps or explicit model dimension limits are rejected rather than flattened to one frame.
+  - **Images:** optimized to fit under `channels.whatsapp.mediaMaxMb` (default 50MB). Opaque images are recompressed to JPEG (default side ladder starts at 2048px, descending on repeated size misses); images with transparency are kept as PNG. If the source is already an acceptable JPEG/PNG/WebP within the size and side-length budget, the original bytes are preserved unchanged instead of being recompressed. Public image filenames use the encoded format, correcting stale extensions such as `.heic` or `.heif` while preserving equivalent aliases such as `.jpeg`. Source directory names are removed from image filenames. GIFs and animated WebP images retain their original bytes; images exceeding byte caps or explicit model dimension limits are rejected rather than flattened to one frame.
   - **Audio/voice:** unless already native voice audio (`.ogg`/`.opus`, or `audio/ogg`/`audio/opus`), outbound audio is transcoded via `ffmpeg` to Opus/OGG (48kHz mono, 64kbps, capped at 20 minutes) before sending as a voice note (`ptt: true`).
   - **Video:** pass-through up to 16MB.
   - **Documents:** anything else, up to 100MB, with filename preserved when available.
@@ -61,7 +61,10 @@ The 16MB audio/video and 100MB document figures above are the shared per-kind me
 - Multiple media entries are sent sequentially if provided.
 
 Generated attachments stay separate from later tool-error warnings. Image references
-in errors or reasoning do not select or discard generated attachments.
+in errors or reasoning do not select or discard generated attachments. Successful
+image-generation completions attach their exact generated images to the follow-up
+agent turn for inspection without sending the files to the chat again. This does
+not expand workspace-only native image discovery to unrelated media-store files.
 
 When a channel converts Markdown image links into attachments, image syntax inside
 code blocks or inline code, and escaped image syntax, stays in the text. Inline
@@ -75,6 +78,9 @@ image destinations retain their URL punctuation.
   - `{{AttachmentContentType}}` — MIME content type.
   - `{{AttachmentDir}}` — directory containing the local path.
   - `{{AttachmentIndex}}` — zero-based source fact index.
+- By default, host runs stage local inputs in a separate directory for each turn under the OpenClaw media store. Use the supplied attachment path to read each file. The configured `attachments.ttlHours` sweep skips copies used by an active turn. Once the turn ends, the next sweep can remove them based on their original age. Save files you want to keep elsewhere. Existing workspace copies stay in place.
+- When filesystem tools are restricted to the workspace, local inputs still stage there so the tools can read them. Sessions sharing a workspace can find those files. Use separate sandboxes for isolation.
+- If you tighten [session permissions](/gateway/permission-modes) during a turn, the native runtime applies the new boundary to subsequent reads. If the original attachment path is now outside that boundary, reattach the file in the restricted session.
 - When a per-session Docker sandbox is enabled, inbound media is copied into the sandbox workspace and the attachment path/reference is rewritten to a sandbox-relative path like `media/inbound/<filename>`.
 - `{{MediaPath}}`, `{{MediaUrl}}`, `{{MediaType}}`, and `{{MediaDir}}` remain deprecated compatibility aliases for the `{{Attachment*}}` names that replaced them in 2026.8.1. Their approved `removeAfter` date is 2026-10-01, gated on a clean published-plugin artifact sweep; migrate before then. See [Media legacy projection](/plugins/sdk-migration/compatibility-policy#media-legacy-projection).
 - Media understanding (configured via `tools.media.*` or shared `tools.media.models`) runs before templating and can insert `[Image]`, `[Audio]`, and `[Video]` blocks into `Body`.

@@ -14,29 +14,22 @@ import type {
   OpenClawAgentDatabaseAdmissionExecution,
 } from "./openclaw-agent-execution-admission-contract.js";
 import type { AgentDatabaseDomainOperations } from "./openclaw-agent-execution-domain.js";
-import type {
-  AgentDatabaseExecutionFileIdentity,
-  AgentDatabaseIncognitoIdentity,
-} from "./openclaw-agent-execution-identity.types.js";
+import type { AgentDatabaseExecutionFileIdentity } from "./openclaw-agent-execution-identity.types.js";
 import type { RegisteredAgentWorkerOperations } from "./openclaw-agent-execution-operations.js";
 
 export type {
   AgentDatabaseFileExecutionIdentity,
   AgentDatabaseExecutionFileIdentity,
-  AgentDatabaseIncognitoIdentity,
 } from "./openclaw-agent-execution-identity.types.js";
 
 export type AgentDatabaseNativeStore = SqliteWorkerStore<AgentDatabaseOperations>;
 export type AgentDatabaseExecutionScope = Pick<AgentDatabaseNativeStore, "execute">;
 
 export type OpenClawAgentDatabaseExecution = OpenClawAgentDatabaseAdmissionExecution & {
-  /** The accepted native receipt; reading this never adopts the current pathname. */
+  onTerminal(listener: (reason: Error) => void): () => void;
   readonly fileIdentity: AgentDatabaseExecutionFileIdentity | undefined;
-  /** Accept the admitted native handle used by a synchronous SDK operation. */
   adoptNativeDatabase(database: OpenClawAgentDatabase): Promise<void>;
-  /** Reuse only a native generation whose preparation and registration publication settled. */
   capturePreparedGenerationClaim(): AgentDatabaseGenerationClaim | undefined;
-  /** Admit a write against existing storage; a missing store remains missing. */
   runExisting<T>(
     source: AgentDatabaseRequestExecutionSource,
     operation: (scope: AgentDatabaseExecutionScope) => Promise<T>,
@@ -44,17 +37,12 @@ export type OpenClawAgentDatabaseExecution = OpenClawAgentDatabaseAdmissionExecu
       | { retireNativeOnFailure: true; withAdmission?: never }
       | {
           retireNativeOnFailure?: never;
-          /** Track read admission; cancellation removes only a waiting host-queue task. */
           withAdmission: <Result>(
             run: () => Promise<Result>,
             signal: AbortSignal,
           ) => Promise<Result>;
         },
   ): Promise<T | undefined>;
-  /**
-   * Join this reference's work; native cleanup failures remain with its resource owner.
-   * The owner may retain one bounded idle generation.
-   */
   release(): Promise<void>;
 };
 
@@ -63,11 +51,16 @@ export type AgentDatabaseFileExecutionOwner = {
   readonly agentId: string;
   readonly sharedDatabaseKey: string;
   readonly creationIdentity?: DatabasePathIdentity;
+  readonly fileIdentity?: AgentDatabaseExecutionFileIdentity;
+  getPendingPreparation(): Promise<void> | undefined;
+  retain(): () => Promise<void>;
+  getOpeningIdentity(): Readonly<DatabasePathIdentity> | undefined;
   borrow(
     pathname: string,
     expectedIdentity?: AgentDatabaseExecutionFileIdentity,
     expectedCreationIdentity?: DatabasePathIdentity,
     requestedPath?: string,
+    observedIdentity?: DatabasePathIdentity,
   ): OpenClawAgentDatabaseExecution;
   closeIdle(): Promise<void>;
   retireForCleanup(): Promise<void>;
@@ -75,18 +68,19 @@ export type AgentDatabaseFileExecutionOwner = {
 };
 
 export type AgentDatabaseNativeGeneration = {
-  failure(): "open-refused" | "native" | undefined;
+  failure(): "open-refused" | "native" | "lost" | undefined;
   isPrepared(): boolean;
-  captureClaim(): AgentDatabaseGenerationClaim;
+  getPendingNativeOpen(): Promise<void> | undefined;
+  getPendingPreparation(): Promise<void> | undefined;
+  captureClaim(assertBorrowed: () => void): AgentDatabaseGenerationClaim;
   run<T>(
     source: AgentDatabaseRequestExecutionSource,
     operation: (scope: AgentDatabaseExecutionScope) => Promise<T>,
     assertCallerCurrent?: (identity?: AgentDatabaseExecutionFileIdentity) => void,
     createIfMissing?: boolean,
     signal?: AbortSignal,
-    readmitSchema?: boolean,
   ): Promise<T | undefined>;
-  close(): Promise<void>;
+  close(onClose?: (incomplete?: AgentDatabaseExecutionFileIdentity) => void): Promise<void>;
 };
 
 export type AgentDatabaseFileExecutionOpen = {
@@ -97,29 +91,21 @@ export type AgentDatabaseFileExecutionOpen = {
   stateDatabasePath: string;
   environment: SqliteWorkerStateContext["environment"];
   expectedIdentity?: AgentDatabaseExecutionFileIdentity;
-  /** Captured before a creating request yields; absence is an identity too. */
+  shutdownCheckpoint?: true;
   creatingIdentity?: DatabasePathIdentity;
   creationClaim?: AgentCreationClaimWitness;
 };
 
-export type AgentDatabaseIncognitoOpen = {
-  kind: "ephemeral";
-  identity: AgentDatabaseIncognitoIdentity;
-  agentId: string;
-  databasePath: string;
-  environment: SqliteWorkerStateContext["environment"];
-};
-
-export type AgentDatabaseExecutionOpen =
-  | AgentDatabaseFileExecutionOpen
-  | AgentDatabaseIncognitoOpen;
-
-export type AgentDatabaseIncognitoAuthority = { assertCurrent(): void };
+export type AgentDatabaseExecutionOpen = AgentDatabaseFileExecutionOpen;
 
 export type AgentDatabaseOperations = AgentDatabaseDomainOperations &
   SessionActorOperations &
   RegisteredAgentWorkerOperations & {
     "database.walMaintenance": { input: SqliteWalPeriodicRequest; output: SqliteWalPeriodicResult };
     "database.prepareWrite": { input: undefined; output: void };
-    "database.recordIntegrity": { input: undefined; output: boolean };
   };
+
+export type AgentDatabaseExecutionState = {
+  owners: Map<string, AgentDatabaseFileExecutionOwner>;
+  idle: Set<AgentDatabaseFileExecutionOwner>;
+};

@@ -1,10 +1,9 @@
 #!/usr/bin/env node
 
-// Prevents local primitive-coercion helpers from regrowing after consolidation.
 import fs from "node:fs";
 import path from "node:path";
-import * as ts from "typescript/unstable/ast";
-import { API } from "typescript/unstable/sync";
+import * as ts from "typescript/ast";
+import { API } from "typescript/sync";
 import { isCodeFile, listRepoFilesSync } from "./check-file-utils.js";
 import { isDirectRunUrl } from "./lib/direct-run.mjs";
 import { runWithFailedTrailer } from "./lib/failed-trailer.mts";
@@ -62,9 +61,15 @@ export const CANONICAL_COERCION_HELPER_OWNERS = [
     ],
   },
   {
+    file: "packages/normalization-core/src/session-key-comparison.ts",
+    kind: "function",
+    names: ["normalizeSessionKeyForComparison"],
+  },
+  {
     file: "packages/normalization-core/src/string-normalization.ts",
     kind: "function",
     names: [
+      "commonPrefixLength",
       "containsAsciiControlCharacter",
       "filterStringEntries",
       "normalizeArrayBackedTrimmedStringList",
@@ -96,12 +101,15 @@ export const CANONICAL_COERCION_HELPER_OWNERS = [
       "asFiniteNumber",
       "asFiniteNumberInRange",
       "asNonNegativeFiniteNumber",
+      "asNonNegativeInteger",
       "asPositiveFiniteNumber",
+      "asPositiveInteger",
       "asPositiveSafeInteger",
       "asSafeIntegerInRange",
       "clampTimerTimeoutMs",
       "clampPositiveTimerTimeoutMs",
       "finiteSecondsToTimerSafeMilliseconds",
+      "floorPositiveFiniteNumber",
       "isFutureDateTimestampMs",
       "nonNegativeSecondsToSafeMilliseconds",
       "parseDateFirstTimestampMs",
@@ -142,9 +150,12 @@ export const CANONICAL_COERCION_HELPER_OWNERS = [
       "asOptionalObjectRecord",
       "asOptionalRecord",
       "asRecord",
+      "ensureRecord",
       "filterStringRecord",
       "isRecord",
+      "isStringArray",
       "isStringRecord",
+      "omitUndefinedFields",
       "readStringField",
     ],
   },
@@ -161,12 +172,18 @@ export const CANONICAL_COERCION_HELPER_OWNERS = [
       "collectErrorGraphCandidates",
       "collectNestedErrorCandidates",
       "extractErrorCodeOrErrno",
+      "formatErrorStackWithMessage",
+      "mapErrorCauseChain",
       "readErrorCauses",
       "stringifyNonErrorCause",
       "toErrorObject",
-      "toStringifiedError",
       "toStructuredErrorObject",
     ],
+  },
+  {
+    file: "packages/normalization-core/src/stringified-error.ts",
+    kind: "function",
+    names: ["toStringifiedError"],
   },
   {
     file: "scripts/lib/error-format.mts",
@@ -196,11 +213,13 @@ export const CANONICAL_COERCION_HELPER_OWNERS = [
 export const CANONICAL_COERCION_MODULES = [
   "packages/normalization-core/src/agent-id.ts",
   "packages/normalization-core/src/string-coerce.ts",
+  "packages/normalization-core/src/session-key-comparison.ts",
   "packages/normalization-core/src/string-normalization.ts",
   "packages/normalization-core/src/number-coercion.ts",
   "packages/normalization-core/src/record-coerce.ts",
   "packages/normalization-core/src/json-coercion.ts",
   "packages/normalization-core/src/error-coercion.ts",
+  "packages/normalization-core/src/stringified-error.ts",
   "packages/normalization-core/src/boolean-coercion.ts",
   "scripts/lib/error-format.mts",
   "src/utils/boolean.ts",
@@ -229,6 +248,12 @@ export const DEFERRED_CANONICAL_COERCION_EXPORTS = [
     name: "formatErrorMessage",
     reason: "Dependency-light scripts retain a deliberately smaller formatting policy.",
   },
+  {
+    file: "scripts/lib/error-format.mts",
+    name: "formatErrorMessageWithCauses",
+    reason:
+      "Dependency-light release diagnostics need bounded cause-chain rendering before install.",
+  },
 ] as const satisfies readonly { file: string; name: string; reason: string }[];
 
 const EXCEPTIONAL_COERCION_HELPER_CARVE_OUTS = [
@@ -249,18 +274,6 @@ const EXCEPTIONAL_COERCION_HELPER_CARVE_OUTS = [
     name: "asStandaloneRecord",
     kind: "variable",
     reason: "Serialized standalone app closure cannot capture module imports.",
-  },
-  {
-    file: "extensions/diffs/src/viewer-payload.ts",
-    name: "isViewerRecord",
-    kind: "function",
-    reason: "Standalone browser asset build cannot resolve workspace package imports.",
-  },
-  {
-    file: "scripts/lib/kova-report-gate.mts",
-    name: "isRecord",
-    kind: "function",
-    reason: "Copied standalone report gate cannot rely on workspace package resolution.",
   },
   {
     file: "scripts/lib/record-shared.mjs",
@@ -310,7 +323,6 @@ const BANNED_HELPER_NAME_PATTERN = new RegExp(
   [...BANNED_HELPER_NAMES].map(escapeRegExp).join("|"),
   "u",
 );
-// One tracked-tree scan covers root configs plus config, Actions, skills, apps, plugins, and packages.
 const SCAN_ROOTS = ["."];
 const GENERATED_OR_FIXTURE_PATH_RE =
   /(?:^|\/)(?:\.generated|__generated__|build|coverage|dist|generated|fixtures|node_modules|test-fixtures|vendor)(?:\/|$)|\.generated\.[^/]+$|\.(?:bundle|min)\.[cm]?[jt]sx?$/u;
@@ -468,7 +480,6 @@ function hasExportModifier(node: ts.ModifiersBase) {
   return node.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword);
 }
 
-/** Finds directly declared callable exports in one selected canonical module. */
 export function findExportedCallableNames(sourceFile: ts.SourceFile) {
   const callableLocals = new Set<string>();
   const exportedNames = new Set<string>();
@@ -517,7 +528,6 @@ export function findExportedCallableNames(sourceFile: ts.SourceFile) {
   return [...exportedNames].toSorted();
 }
 
-/** Requires every selected callable export to be enforced or explicitly deferred. */
 export function auditCanonicalCoercionExports(
   exportsByFile: ReadonlyMap<string, readonly string[]>,
   classifications: readonly CanonicalCoercionExportClassification[],
@@ -548,7 +558,6 @@ export function auditCanonicalCoercionExports(
   return { invalidClassifications, staleClassifications, unclassifiedExports };
 }
 
-/** Checks exact file/name/kind carve-outs and rejects stale or excess entries. */
 export function auditCoercionHelperDeclarations(
   declarations: readonly CoercionHelperDeclaration[],
   carveOuts: readonly CoercionHelperCarveOut[],
@@ -614,7 +623,8 @@ function auditDefaultCanonicalExports(repoRoot: string, parser: API): CanonicalC
   const exportsByFile = new Map(
     auditedModules.map((file) => {
       const source = fs.readFileSync(path.join(repoRoot, file), "utf8");
-      const exportedNames = findExportedCallableNames(parser.createSourceFile(file, source));
+      using retainedSource = parser.createSourceFile(file, source);
+      const exportedNames = findExportedCallableNames(retainedSource.sourceFile);
       if (!mixedModules.has(file)) {
         return [file, exportedNames] as const;
       }
@@ -661,7 +671,6 @@ export async function runCoercionHelperDeclarationGuard(
   const readBatchSize = 32;
   for (let offset = 0; offset < relativeFiles.length; offset += readBatchSize) {
     const files = relativeFiles.slice(offset, offset + readBatchSize);
-    // Retain only one batch of source text and join every read before reporting an error.
     const sources = await Promise.allSettled(
       files.map(async (file) => {
         const absolutePath = path.join(repoRoot, file);
@@ -672,7 +681,6 @@ export async function runCoercionHelperDeclarationGuard(
       }),
     );
     for (const result of sources) {
-      // Consume in path order so an earlier parse error also precedes later read errors.
       if (result.status === "rejected") {
         throw result.reason;
       }
@@ -680,11 +688,12 @@ export async function runCoercionHelperDeclarationGuard(
         if (!BANNED_HELPER_NAME_PATTERN.test(result.value.source)) {
           continue;
         }
+        using retainedSource = parser.createSourceFile(result.value.file, result.value.source);
         declarations.push(
           ...findBannedCoercionHelperDeclarations(
             result.value.source,
             result.value.file,
-            parser.createSourceFile(result.value.file, result.value.source),
+            retainedSource.sourceFile,
           ),
         );
       }

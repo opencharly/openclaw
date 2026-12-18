@@ -1,6 +1,11 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { SessionMembershipFact } from "../config/sessions/session-membership-facts.types.js";
+import type {
+  SessionMembershipFact,
+  SessionMember,
+  SessionParticipantRecord,
+} from "../config/sessions/session-membership-facts.types.js";
 import type { SessionAcpMeta, SessionEntry } from "../config/sessions/types.js";
+import { sqlPublicationAnchor, type EngineConnection } from "../infra/sql-connection.js";
 import {
   hasSqlitePostCommitScope,
   publishSqliteCommittedState,
@@ -16,7 +21,6 @@ export type SessionRowFacts =
   | {
       kind: "replacement";
       membership: SessionMembershipFact;
-      /** Missing policy coverage must not preserve an already prepared send. */
       communicationBinding?: string;
       lifecycleChanged?: boolean;
     }
@@ -33,11 +37,16 @@ export type SessionRowFacts =
       sessionId: string;
       category: string | null;
       clearMembers: boolean;
-      /** Exact peer-policy/lifecycle projection; absent publications require a fresh read. */
       communicationBinding?: string;
       lifecycleChanged?: boolean;
     }
-  | { kind: "member"; sessionId: string; identityId: string; present: boolean }
+  | {
+      kind: "member";
+      sessionId: string;
+      identityId: string;
+      present: boolean;
+      access?: SessionMember["access"];
+    }
   | {
       kind: "owner";
       sessionId: string;
@@ -46,13 +55,13 @@ export type SessionRowFacts =
     }
   | {
       kind: "participants";
-      /** Participant history belongs to the logical key, across transcript replacements. */
       projection?: Pick<SessionEntry, "participants" | "participantCount">;
-      /** Count-only contributions leave display identity and ordering unchanged. */
       projectionChanged?: false;
+      records?: readonly SessionParticipantRecord[];
+      actorVersion?: { epoch: string; sequence: number };
     }
   | { kind: "category"; sessionId: string; category: string | null }
-  | { kind: "removed" };
+  | { kind: "removed"; transcriptInventoryUnchanged?: true };
 
 export type SessionRowChange =
   | {
@@ -60,21 +69,21 @@ export type SessionRowChange =
       agentId?: string;
       storePath?: string;
       scope?: "automation" | "runtime" | "session-entry" | "acp" | "transcript";
-      /** Category uncertainty cannot change identity or lineage; other storage outcomes can. */
+      runtimeSession?: { sessionId: string; agentId?: string };
+      runtimeRunId?: string;
       factsInvalidated?: true | "category";
-      /** Omission is a metadata notification; storage owners publish their changed facts. */
       facts?: SessionRowFacts;
     }
   | {
       all: true;
       scope: string | { agentId?: string; storePath?: string; topology?: true };
+      runtimeSession?: { sessionId: string; agentId?: string };
+      runtimeRunId?: string;
       factsInvalidated?: true;
     };
 
-/** Display/runtime and auth refreshes do not replace committed storage facts. */
 export function sessionChangeScopeAffectsStoredRows(change: SessionRowChange): boolean {
   if ("all" in change) {
-    // Profiles still refresh authorization at its owner, independently of row freshness.
     return (
       typeof change.scope !== "string" ||
       ![
@@ -96,7 +105,6 @@ export function sessionChangeScopeAffectsStoredRows(change: SessionRowChange): b
   return change.scope !== "automation" && change.scope !== "runtime" && change.scope !== "acp";
 }
 
-/** Store discovery fences also apply to agent-scoped topology publications. */
 export function isSessionStoreTopologyChange(change: SessionRowChange): boolean {
   return (
     "all" in change &&
@@ -105,9 +113,38 @@ export function isSessionStoreTopologyChange(change: SessionRowChange): boolean 
   );
 }
 
+export async function readWithSessionStoreTopology<T>(read: () => Promise<T>): Promise<T> {
+  let changed: boolean;
+  const stop = sessionChanges.subscribeFacts((change) => {
+    if (isSessionStoreTopologyChange(change)) {
+      changed = true;
+    }
+  });
+  try {
+    for (;;) {
+      changed = false;
+      try {
+        const result = await read();
+        if (!changed) {
+          return result;
+        }
+      } catch (error) {
+        if (!changed) {
+          throw error;
+        }
+      }
+    }
+  } finally {
+    stop();
+  }
+}
+
 type SessionRowNotification =
-  | Omit<Extract<SessionRowChange, { sessionKey: string }>, "facts" | "factsInvalidated">
-  | Omit<Extract<SessionRowChange, { all: true }>, "factsInvalidated">;
+  | Omit<
+      Extract<SessionRowChange, { sessionKey: string }>,
+      "facts" | "factsInvalidated" | "runtimeRunId"
+    >
+  | Omit<Extract<SessionRowChange, { all: true }>, "factsInvalidated" | "runtimeRunId">;
 
 const listeners = resolveGlobalSet<(change: SessionRowNotification) => void>(
   Symbol.for("openclaw.sessionRowChanges"),
@@ -138,37 +175,34 @@ const rowRevision = resolveGlobalSingleton(Symbol.for("openclaw.sessionRowChange
   value: 0,
 }));
 
-/** Fences derived reports across metadata, sharing, topology, and uncertain writes. */
 export function readSessionRowChangeRevision(): number {
   return rowRevision.value;
 }
 
-/** Worker receipts borrow the producer's transaction postimages, including savepoint rollback. */
 export function captureSessionRowChanges<T>(
-  database: DatabaseSync,
+  database: EngineConnection,
   run: (changes: readonly SessionRowChange[]) => T,
 ) {
+  const anchor = sqlPublicationAnchor(database);
   const changes: SessionRowChange[] = [];
-  const active = captures.get(database) ?? new Set<SessionRowChange[]>();
+  const active = captures.get(anchor) ?? new Set<SessionRowChange[]>();
   active.add(changes);
-  captures.set(database, active);
+  captures.set(anchor, active);
   try {
     return { result: run(changes), changes };
   } finally {
     active.delete(changes);
     if (active.size === 0) {
-      captures.delete(database);
+      captures.delete(anchor);
     }
   }
 }
 
-/** Failure invalidations retain physical provenance, but never their old postimages. */
 export function sessionRowChangeSource(change: object): object {
   return invalidationSources.get(change) ?? change;
 }
 
 export const sessionChanges = {
-  /** Authority-only facts join commit installation without a duplicate presentation event. */
   markFactsOnly<T extends SessionRowChange>(change: T, install?: () => void): T {
     privateFacts.set(change, install);
     return change;
@@ -176,15 +210,12 @@ export const sessionChanges = {
   subscribe(listener: (change: SessionRowNotification) => void): () => void {
     return registerListener(listeners, listener);
   },
-  /** Install prepared facts only; live-row observers run after every commit callback. */
   subscribeFacts(listener: (change: SessionRowChange) => void): () => void {
     return registerListener(factListeners, listener);
   },
-  /** Refresh resident rows after all committed facts, before public observers can broadcast. */
   subscribeProjection(listener: (change: SessionRowChange) => void): () => void {
     return registerListener(projectionListeners, listener);
   },
-  /** Pending or indeterminate work fences facts without announcing a committed change. */
   invalidate(change: SessionRowChange): void {
     rowRevision.value += 1;
     notifyListeners(factListeners, change);
@@ -192,20 +223,20 @@ export const sessionChanges = {
       notifyListeners(projectionListeners, change);
     }
   },
-  /** SQLite observers run only after all committed owner state has settled. */
-  emit(change: SessionRowChange, database?: DatabaseSync): void {
+  emit(change: SessionRowChange, database?: EngineConnection): void {
     sessionChanges.emitBatch([change], database);
   },
   emitBatch(
     changes: readonly SessionRowChange[],
-    database?: DatabaseSync,
+    database?: EngineConnection,
     beforePublicNotifications?: () => void,
   ): void {
-    if (database && hasSqlitePostCommitScope(database)) {
-      for (const captured of captures.get(database) ?? []) {
+    const anchor = database && sqlPublicationAnchor(database);
+    if (anchor && hasSqlitePostCommitScope(anchor)) {
+      for (const captured of captures.get(anchor) ?? []) {
         const start = captured.length;
         if (
-          !stageSqliteTransactionState(database, {
+          !stageSqliteTransactionState(anchor, {
             stage: () => captured.push(...changes),
             commit() {},
             rollback: () => captured.splice(start),
@@ -244,10 +275,19 @@ export const sessionChanges = {
       } finally {
         for (const change of visible) {
           if ("sessionKey" in change) {
-            const { facts: _facts, factsInvalidated: _invalidated, ...notification } = change;
+            const {
+              facts: _facts,
+              factsInvalidated: _invalidated,
+              runtimeRunId: _runId,
+              ...notification
+            } = change;
             notifyListeners(listeners, notification);
           } else {
-            const { factsInvalidated: _invalidated, ...notification } = change;
+            const {
+              factsInvalidated: _invalidated,
+              runtimeRunId: _runId,
+              ...notification
+            } = change;
             notifyListeners(listeners, notification);
           }
         }
@@ -269,7 +309,6 @@ export const sessionChanges = {
           }
           return invalidated;
         });
-        // Notify both owners even if one cannot retire its failed installation.
         const failures: unknown[] = [];
         for (const [targets, batch] of [
           [factListeners, invalidations],
@@ -287,7 +326,7 @@ export const sessionChanges = {
       },
       notify: publish,
     };
-    if (!database || !stageSqliteCommittedPublication(database, publication)) {
+    if (!anchor || !stageSqliteCommittedPublication(anchor, publication)) {
       publishSqliteCommittedState(publication);
     }
   },

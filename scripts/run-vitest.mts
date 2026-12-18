@@ -1,8 +1,7 @@
-// Runs Vitest through repo project selection, local scheduling policy, output
-// watchdogs, and process-group cleanup.
 import fs from "node:fs";
 import { constants as osConstants } from "node:os";
 import path from "node:path";
+import { isSecretEgressProxyEnv } from "../src/secrets/egress-proxy/environment.ts";
 import { assertTestHomeSelection } from "../test/test-home-policy.mts";
 import { agentVitestProjectOwners } from "../test/vitest/vitest.agents-paths.mjs";
 import { toolingIsolatedTestFiles } from "../test/vitest/vitest.tooling-isolated-paths.mjs";
@@ -10,10 +9,15 @@ import {
   isPluginControlUiPath,
   isUiBrowserTestFile,
   isUiTestTarget,
-  uiTimingTestFiles,
+  isUiTimingTestFile,
 } from "../test/vitest/vitest.ui-paths.mjs";
 import { boundaryTestFiles } from "../test/vitest/vitest.unit-paths.mjs";
 import { parsePermissiveBooleanToken } from "./lib/arg-utils.mts";
+import {
+  AUTO_REPLY_REPLY_VITEST_CONFIG,
+  AUTO_REPLY_VITEST_CONFIG,
+  createAutoReplyTestTargetChunks,
+} from "./lib/auto-reply-test-plan.mts";
 import { resolveExtensionTestConfig } from "./lib/extension-test-plan.mts";
 import { createGatewayServerTestTargetChunks } from "./lib/gateway-server-test-plan.mts";
 import { resolveRepoRoot } from "./lib/repo-root.mjs";
@@ -26,19 +30,20 @@ import { createVitestCacheSlots, resolveVitestCacheRoot } from "./lib/vitest-cac
 import {
   hasNonRunVitestSubcommand,
   collectVitestFileFilters,
+  replaceVitestFileFilters,
   resolveBooleanModeFlag,
   resolveExplicitVitestMode,
   vitestOptionConsumesNextArg,
 } from "./lib/vitest-cli-mode.mts";
 import { parseVitestExecutionArgs } from "./lib/vitest-cli.mts";
 import { resolveVitestHomeSelection } from "./lib/vitest-home-selection.mts";
+import { resolveVitestNodeArgs } from "./lib/vitest-node-args.mts";
 import {
   VITEST_INFRASTRUCTURE_EXIT_CODE,
   vitestInfrastructureExitCode,
 } from "./lib/vitest-outcome.mts";
 import {
   resolveVitestProcessEnv,
-  resolveVitestNodeArgs,
   resolveRunVitestSpawnEnv,
   resolveVitestNoOutputTimeoutMs,
   resolveVitestNoOutputHeartbeatMs,
@@ -54,6 +59,9 @@ import {
 import {
   resolveVitestRuntimeCliSelections,
   shouldPrepareVitestCoreWorkers,
+  selectVitestWorkerPreset,
+  shouldUseRuntimeOnlyVitestWorkers,
+  shouldUseToolingOnlyVitestWorkers,
 } from "./lib/vitest-runtime-selection.mts";
 import {
   resolveNativeBunTestCommand,
@@ -64,6 +72,7 @@ import {
   stripVitestAnsi,
   writeVitestUnhandledErrorSummary,
 } from "./lib/vitest-unhandled-errors.mts";
+import { getVitestWorkerDescriptor } from "./lib/vitest-worker-descriptor.mts";
 import { createVitestWorkerRun, type VitestWorkerRun } from "./lib/vitest-worker-run.mts";
 import { createPnpmRunnerSpawnSpec, type PnpmRunnerParams } from "./pnpm-runner.mts";
 import {
@@ -152,10 +161,6 @@ function insertVitestTargets(argv: string[], targets: string[]): string[] {
   return [...argv.slice(0, insertionIndex), ...targets, ...argv.slice(insertionIndex)];
 }
 
-/**
- * Bounds shared-worker lifetime with fresh processes so broad non-isolated
- * runs do not exhaust the worker heap.
- */
 export function resolveBoundedVitestInvocations(
   argv: string[],
   options: {
@@ -170,8 +175,13 @@ export function resolveBoundedVitestInvocations(
   const cwd = options.cwd ?? process.cwd();
   const mode = resolveExplicitVitestMode(argv);
   const isE2E = matchesVitestConfigPath(normalizedConfig, E2E_VITEST_CONFIG);
+  const autoReplyConfig = [AUTO_REPLY_VITEST_CONFIG, AUTO_REPLY_REPLY_VITEST_CONFIG].find(
+    (candidate) => matchesVitestConfigPath(normalizedConfig, candidate),
+  );
   if (
-    (!isE2E && !matchesVitestConfigPath(normalizedConfig, GATEWAY_SERVER_VITEST_CONFIG)) ||
+    (!isE2E &&
+      !autoReplyConfig &&
+      !matchesVitestConfigPath(normalizedConfig, GATEWAY_SERVER_VITEST_CONFIG)) ||
     mode === "watch" ||
     hasExplicitDisabledRunFlag(argv) ||
     (mode !== "run" && parsePermissiveBooleanToken(env.CI) !== true) ||
@@ -183,8 +193,6 @@ export function resolveBoundedVitestInvocations(
     return [argv];
   }
   if (isE2E) {
-    // Let Vitest own include/exclude and shard membership. Filtered and report-producing
-    // calls retain one process so small selections and aggregate outputs keep their semantics.
     if (
       collectExplicitFileTargetArgs(argv, (arg) => arg !== "run").length > 0 ||
       argv.includes("--") ||
@@ -212,13 +220,14 @@ export function resolveBoundedVitestInvocations(
       `--shard=${index + 1}/${E2E_TEST_PROCESS_COUNT}`,
     ]);
   }
-  const chunks = options.gatewayServerTargetChunks ?? createGatewayServerTestTargetChunks(cwd);
-  return chunks.length > 1 ? chunks.map((targets) => insertVitestTargets(argv, targets)) : [argv];
+  const chunks = autoReplyConfig
+    ? createAutoReplyTestTargetChunks(autoReplyConfig, cwd, argv, env)
+    : (options.gatewayServerTargetChunks ?? createGatewayServerTestTargetChunks(cwd, argv, env));
+  return chunks.length > 1
+    ? chunks.map((targets) => replaceVitestFileFilters(argv, targets))
+    : [argv];
 }
 
-/**
- * Builds spawn options for the primary Vitest child process.
- */
 export function resolveVitestSpawnParams(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
@@ -230,24 +239,16 @@ export function resolveVitestSpawnParams(
   };
 }
 
-/**
- * Filters known noisy Vitest stderr lines after stripping ANSI escapes.
- */
 export function shouldSuppressVitestStderrLine(line: string): boolean {
   const normalizedLine = stripVitestAnsi(line);
   return SUPPRESSED_VITEST_STDERR_PATTERNS.some((pattern) => normalizedLine.includes(pattern));
 }
 
-/**
- * Detects pnpm exec node invocations so the wrapper can spawn Node directly.
- */
 function resolveDirectNodeVitestArgs(pnpmArgs: string[]): string[] | null {
   return pnpmArgs[0] === "exec" && pnpmArgs[1] === "node" ? pnpmArgs.slice(2) : null;
 }
 
 function hasExplicitVitestConfigArg(argv: string[]): boolean {
-  // Delegation consumes separators; keep config-bearing argv direct so its tail
-  // cannot become an active override in the project runner.
   return argv.some(
     (arg) =>
       arg === "--config" || arg === "-c" || arg.startsWith("--config=") || arg.startsWith("-c="),
@@ -325,8 +326,6 @@ function isOwnedExtensionRootTarget(arg: string, cwd: string, fsImpl: VitestPath
   ) {
     return false;
   }
-  // Extension roots delegate so the bounded planner owns process lifetime (#124413).
-  // Raw Vitest would run the workspace config as one process.
   return resolveExtensionTestConfig(relative).length > 0;
 }
 
@@ -401,9 +400,6 @@ function collectExplicitTestFileArgs(argv: string[]): string[] {
   return collectExplicitFileTargetArgs(argv, isExplicitTestFileArg);
 }
 
-/**
- * Forces explicit test-file targets to fail when Vitest finds no matching tests.
- */
 export async function resolveExplicitTestFileNoPassArgs(argv: string[]): Promise<string[]> {
   if (collectExplicitTestFileArgs(argv).length === 0) {
     return argv;
@@ -431,12 +427,8 @@ export async function resolveExplicitTestFileNoPassArgs(argv: string[]): Promise
   }
   if (policyArgs.length) {
     const { parseCLI } = await import("vitest/node");
-    // Validate only the scalar policy can overwrite; the child owns help/version
-    // and unrelated errors. parseCLI mutates its input, so always give it a copy.
     parseCLI(["vitest", ...policyArgs], { allowUnknownOptions: true });
   }
-  // CAC camelcases after parsing. Negate every raw spelling so a later alias
-  // cannot overwrite strict policy, without erasing caller scalar errors.
   return insertVitestTargets(
     argv,
     Array.from(spellings, (name) => `--no-${name}`),
@@ -526,12 +518,10 @@ function resolveDelegatedVitestArgs(argv: string[]): string[] {
   return optionArgs.length > 0 ? [...positionalArgs, "--", ...optionArgs] : positionalArgs;
 }
 
-/**
- * Delegates explicit path runs to the repo test-projects runner.
- */
 export function resolveTestProjectsDelegationArgs(
   argv: string[],
   cwd = process.cwd(),
+  explicitTestsOnly = false,
 ): string[] | null {
   if (
     hasExplicitVitestConfigArg(argv) ||
@@ -540,6 +530,8 @@ export function resolveTestProjectsDelegationArgs(
     resolveExplicitVitestMode(argv) === "watch" ||
     hasNonRunVitestSubcommand(argv) ||
     hasExplicitDisabledRunFlag(argv) ||
+    (explicitTestsOnly &&
+      collectVitestFileFilters(argv).some((arg) => !isExplicitTestFileArg(arg))) ||
     collectExplicitProjectRouterTargetArgs(argv, cwd).length === 0
   ) {
     return null;
@@ -547,9 +539,6 @@ export function resolveTestProjectsDelegationArgs(
   return resolveDelegatedVitestArgs(argv);
 }
 
-/**
- * Lists explicit test file targets missing from the current checkout.
- */
 export function resolveMissingExplicitTestFiles(
   argv: string[],
   cwd = process.cwd(),
@@ -588,9 +577,6 @@ function isToolingDockerTestTarget(target: string): boolean {
   return target === "test/scripts/docker-build-helper.test.ts";
 }
 
-/**
- * Resolves config defaults and explicit-file handling for wrapper-inferred runs.
- */
 export function resolveImplicitVitestArgs(argv: string[], cwd = process.cwd()): string[] {
   if (hasExplicitVitestConfigArg(argv)) {
     return argv;
@@ -601,8 +587,6 @@ export function resolveImplicitVitestArgs(argv: string[], cwd = process.cwd()): 
     (arg) => arg === "--isolate" || arg === "--no-isolate" || arg.startsWith("--isolate="),
   );
   if (!hasExplicitIsolation && collectExplicitDirectoryTargetArgs(argv, cwd).length > 1) {
-    // Mixed directory selectors can activate overlapping Vitest projects.
-    // Isolate their module caches so one project's mocks cannot poison another.
     const resolved = [...argv];
     resolved.splice(separatorIndex < 0 ? resolved.length : separatorIndex, 0, "--isolate");
     return resolved;
@@ -619,7 +603,6 @@ export function resolveImplicitVitestArgs(argv: string[], cwd = process.cwd()): 
   if (testTargets.length > 0 && testTargets.every(isToolingTestTarget)) {
     return withImplicitVitestConfig(argv, TOOLING_VITEST_CONFIG);
   }
-  // Glob selectors can span both browser owners; the root project matrix partitions them.
   if (testTargets.some((target) => /[*?[\]{}]|[@+!]\(/u.test(target))) {
     return argv;
   }
@@ -630,8 +613,7 @@ export function resolveImplicitVitestArgs(argv: string[], cwd = process.cwd()): 
     testTargets.length > 0 &&
     testTargets.every((target) => isUiTestTarget(target) && !isUiBrowserTestFile(target))
   ) {
-    // Mixed timing/ordinary UI selection needs the root matrix to preserve groups.
-    if (testTargets.some((target) => uiTimingTestFiles.includes(target))) {
+    if (testTargets.some((target) => isUiTimingTestFile(target, cwd))) {
       return argv;
     }
     return withImplicitVitestConfig(argv, UI_VITEST_CONFIG);
@@ -639,9 +621,6 @@ export function resolveImplicitVitestArgs(argv: string[], cwd = process.cwd()): 
   return argv;
 }
 
-/**
- * Installs the no-output watchdog for long-running Vitest children.
- */
 export function installVitestNoOutputWatchdog(params: {
   streams?: Array<WatchdogStream | null>;
   timeoutMs: number | null;
@@ -780,9 +759,6 @@ export function installVitestNoOutputWatchdog(params: {
   };
 }
 
-/**
- * Forwards child output while optionally suppressing complete stderr lines.
- */
 function forwardVitestOutput(
   stream: VitestOutputStream | null,
   target: VitestOutputTarget,
@@ -824,9 +800,12 @@ function forwardVitestOutput(
   });
 }
 
-/**
- * Joins watched Vitest processes and keeps expired deadlines failed after cooperative exits.
- */
+export type VitestCliLaunch = {
+  entry: string;
+  createArgs: (defaults: string[]) => string[];
+  maxInvocations?: number;
+};
+
 export function spawnWatchedVitestProcess({
   pnpmArgs = [],
   nativeBunFiles,
@@ -834,6 +813,7 @@ export function spawnWatchedVitestProcess({
   env,
   onNoOutputTimeout,
   workerRun,
+  cliLaunch,
   homeMode = nativeBunFiles
     ? "hermetic"
     : resolveVitestHomeSelection(pnpmArgs, { cwd: spawnParams.cwd, env }),
@@ -841,6 +821,7 @@ export function spawnWatchedVitestProcess({
   spawnParams: PnpmRunnerParams;
   env: NodeJS.ProcessEnv;
   onNoOutputTimeout?: () => void;
+  cliLaunch?: VitestCliLaunch;
 } & (
   | {
       pnpmArgs: string[];
@@ -863,22 +844,37 @@ export function spawnWatchedVitestProcess({
   const testCommand = nativeBunFiles
     ? resolveNativeBunTestCommand(
         validateNativeBunTestFiles(nativeBunFiles, spawnParams.cwd ?? process.cwd()),
+        undefined,
+        env,
       )
     : directNodeArgs
       ? resolveVitestTestCommand(directNodeArgs, env)
       : undefined;
-  if (workerRun && testCommand) {
-    // Give either runtime the same owned compiled-subprocess generation.
+  if ((workerRun || cliLaunch) && testCommand) {
     const cliIndex = testCommand.args.findIndex((arg) => path.basename(arg) === "vitest.mjs");
     if (cliIndex < 0) {
       throw new Error("Compiled subprocess owner requires a native Vitest CLI spec");
     }
-    testCommand.args.splice(
-      cliIndex,
-      0,
-      path.join(resolveRepoRoot(import.meta.url), "scripts/lib/vitest-worker-bootstrap.mts"),
-      workerRun.descriptor.directory,
-    );
+    if (cliLaunch) {
+      const defaults = testCommand.args.slice(cliIndex + 1);
+      testCommand.args.splice(
+        cliIndex,
+        testCommand.args.length - cliIndex,
+        cliLaunch.entry,
+        ...cliLaunch.createArgs(defaults),
+      );
+    }
+    if (workerRun) {
+      testCommand.args.splice(
+        cliIndex,
+        0,
+        path.join(resolveRepoRoot(import.meta.url), "scripts/lib/vitest-worker-bootstrap.mts"),
+        workerRun.descriptor.directory,
+        ...(workerRun.descriptor.preset && workerRun.descriptor.preset !== "full"
+          ? [`--worker-preset=${workerRun.descriptor.preset}`]
+          : []),
+      );
+    }
   }
   const childSpawnParams: PnpmRunnerParams = workerRun
     ? {
@@ -945,12 +941,12 @@ export function spawnWatchedVitestProcess({
   });
   const unhandledErrors = createVitestUnhandledErrorDetector();
   const forwardedOutput = Promise.all([
-    forwardVitestOutput(child.stdout, process.stdout, undefined, unhandledErrors.observe),
+    forwardVitestOutput(child.stdout, process.stdout, undefined, unhandledErrors.observeLine),
     forwardVitestOutput(
       child.stderr,
       process.stderr,
       shouldSuppressVitestStderrLine,
-      unhandledErrors.observe,
+      unhandledErrors.observeLine,
     ),
   ]);
 
@@ -1025,7 +1021,7 @@ export async function runVitest(
     }
     return;
   }
-  if (argv.some((arg) => arg === "--isolated-image" || arg.startsWith("--isolated-image="))) {
+  if (argv.some((arg) => /^--isolated-(?:image|runtime)(?:=|$)/u.test(arg))) {
     const { parseIsolatedVitestArgs, runIsolatedVitest } =
       await import("./lib/vitest-isolated.mts");
     const isolated = parseIsolatedVitestArgs(argv);
@@ -1035,6 +1031,7 @@ export async function runVitest(
         isolated.image,
         isolated.args,
         env,
+        isolated.runtime,
       );
       return;
     }
@@ -1068,8 +1065,6 @@ export async function runVitest(
   const repoRoot = resolveRepoRoot(import.meta.url);
   let vitestCliEntry;
   try {
-    // Resolution owns hydrated-module linking and missing-dependency guidance;
-    // it must finish before the execution parser imports Vitest.
     vitestCliEntry = resolveVitestCliEntry({ baseDir: repoRoot });
   } catch (error) {
     if (isErrorWithCode(error, "OPENCLAW_MISSING_VITEST")) {
@@ -1079,35 +1074,104 @@ export async function runVitest(
     }
     throw error;
   }
+  const { prepareProtocolValidators } = await import("./prepare-protocol-validators.mjs");
+  prepareProtocolValidators("available", repoRoot);
   const { parseCLI } = await import("vitest/node");
   const execution = parseVitestExecutionArgs(vitestArgs, parseCLI);
   const invocations = execution
     ? resolveBoundedVitestInvocations(vitestArgs, { env })
     : [vitestArgs];
-  const sourceMode =
-    !execution || execution.options.watch || resolveExplicitVitestMode(vitestArgs) === "watch";
+  const watch = execution?.options.watch || resolveExplicitVitestMode(vitestArgs) === "watch";
+  const sourceMode = !execution || watch;
   const config = resolveVitestConfigArg(vitestArgs);
   const relativeConfig = config
     ? toRepoRelativeArg(path.resolve(config), repoRoot)
     : config === null && !sourceMode && process.cwd() === repoRoot
       ? "vitest.config.ts"
       : "";
-  const invocationEnv =
-    invocations.length > 1 && relativeConfig === E2E_VITEST_CONFIG
-      ? { ...env, ...(await prepareE2eVitestRuntime(env)) }
-      : env;
-  // Canonical configs have known project scopes. Custom roots/projects keep
-  // their own setup; never infer their runtime selection from a config name.
-  const canonicalSelection =
+  if (relativeConfig === "test/vitest/vitest.ui-e2e.config.ts" && (execution || watch)) {
+    if (process.platform === "linux" && isSecretEgressProxyEnv(env, "HTTP_PROXY")) {
+      if (watch) {
+        throw new Error(
+          "Control UI watch mode cannot observe host edits in an isolated snapshot. Run once without --watch, or watch on a keyless host.",
+        );
+      }
+      const hostInput = Object.keys(env).find(
+        (key) =>
+          env[key] &&
+          (key.startsWith("OPENCLAW_UI_E2E_") ||
+            key.startsWith("OPENCLAW_CONTROL_UI_E2E_") ||
+            /^(?:OPENCLAW|DAYBREAK)_(?:.*_)?(?:CAPTURE|PROOF|LIVE|SHOT|SCREENSHOTS?|VIDEO_DIR|OUTPUT_DIR)(?:_|$)/u.test(
+              key,
+            ) ||
+            key.startsWith("OPENCLAW_DESKTOP_REAL_") ||
+            key.startsWith("OPENCLAW_GITHUB_TOOL_") ||
+            key.startsWith("OCID_") ||
+            [
+              "OPENCLAW_TERMINAL_UPLOAD_EXPECT_PRESENT",
+              "OPENCLAW_CATALOG_DASHBOARD_MS",
+              "OPENCLAW_DEEPSEEK_UI_PACKAGE",
+              "OPENCLAW_MEMBER_DEVICES_UI_ROOT",
+              "OPENCLAW_E2E_USE_PREBUILT_DIST",
+              "OPENCLAW_VITEST_INCLUDE_FILE",
+              "BUN_BIN",
+              "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH",
+            ].includes(key)),
+      );
+      if (hostInput) {
+        throw new Error(
+          `Automatic Control UI isolation cannot preserve ${hostInput}. Use a keyless host for custom test inputs or exported artifacts.`,
+        );
+      }
+      const args = [...vitestArgs];
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i]!;
+        if (/^(?:--config|-c)=?$/u.test(arg)) {
+          args[i + 1] = relativeConfig;
+          break;
+        }
+        if (/^(?:--config|-c)=/u.test(arg)) {
+          args[i] = "--config=" + relativeConfig;
+          break;
+        }
+        if (vitestOptionConsumesNextArg(arg, args[i + 1])) {
+          i++;
+        }
+      }
+      const { isolatedControlUiImage, runIsolatedVitest } =
+        await import("./lib/vitest-isolated.mts");
+      process.exitCode = await runIsolatedVitest(
+        repoRoot,
+        isolatedControlUiImage,
+        args,
+        env,
+        (await import("./lib/test-runtime.mts")).resolveTestRuntime(env),
+      );
+      return;
+    }
+    if (env.npm_lifecycle_event === "test:ui:e2e") {
+      const { ensurePlaywrightChromium } = await import("./ensure-playwright-chromium.mts");
+      const status = ensurePlaywrightChromium({ env, ensureFfmpeg: true });
+      if (status !== 0) {
+        process.exitCode = status;
+        return;
+      }
+    }
+  }
+  const canonicalRootRun =
     execution &&
     !hasAlternateVitestRootArg(vitestArgs) &&
-    !hasExplicitVitestProjectArg(vitestArgs) &&
     !hasNonRunVitestSubcommand(vitestArgs) &&
     !hasExplicitDisabledRunFlag(vitestArgs);
+  const canonicalSelection = canonicalRootRun && !hasExplicitVitestProjectArg(vitestArgs);
+  const invocationEnv =
+    canonicalSelection && relativeConfig === E2E_VITEST_CONFIG
+      ? { ...env, ...(await prepareE2eVitestRuntime(env)) }
+      : env;
   if (canonicalSelection && relativeConfig) {
     const code = await prepareVitestRuntime(
       invocations.flatMap((cliArgs) =>
-        resolveVitestRuntimeCliSelections(relativeConfig, cliArgs, invocationEnv),
+        resolveVitestRuntimeCliSelections(relativeConfig, cliArgs, invocationEnv, sourceMode),
       ),
       invocationEnv,
     );
@@ -1118,19 +1182,43 @@ export async function runVitest(
   }
   const workers = sourceMode
     ? undefined
-    : createVitestWorkerRun(resolveVitestProcessEnv(invocationEnv));
+    : createVitestWorkerRun(
+        resolveVitestProcessEnv(invocationEnv),
+        getVitestWorkerDescriptor(),
+        selectVitestWorkerPreset(
+          Boolean(
+            (canonicalSelection &&
+              (relativeConfig === "test/vitest/vitest.ui-e2e.config.ts" ||
+                relativeConfig === "test/vitest/vitest.extension-browser.config.ts" ||
+                shouldUseRuntimeOnlyVitestWorkers(
+                  relativeConfig,
+                  vitestArgs,
+                  invocationEnv,
+                  execution?.options.testNamePattern,
+                ))) ||
+            (canonicalRootRun && relativeConfig === "test/vitest/vitest.ui-e2e-prebuilt.config.ts"),
+          ),
+          Boolean(
+            canonicalSelection &&
+            shouldUseToolingOnlyVitestWorkers(
+              relativeConfig,
+              vitestArgs,
+              invocationEnv,
+              execution?.options.testNamePattern,
+            ),
+          ),
+          getVitestWorkerDescriptor()?.preset,
+        ),
+      );
   const withCacheSlot = createVitestCacheSlots();
   let interrupted: NodeJS.Signals | undefined;
   let preparingWorkers = false;
   const onSignal = (signal: NodeJS.Signals) => {
     interrupted ??= signal;
     if (preparingWorkers) {
-      // No borrower can finish admission yet; cancel through the existing owner.
       void workers?.dispose().catch(() => {});
     }
   };
-  // The invocation outlives child-scoped handlers when admission or final
-  // verification is still reading. Retain signal ownership through disposal.
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
   try {
@@ -1195,8 +1283,6 @@ export async function runVitest(
       );
       interrupted ??= signal ?? undefined;
       const exitCode = code ?? VITEST_INFRASTRUCTURE_EXIT_CODE;
-      // Ordinary test failures must not hide later files; interruptions stop
-      // admission and are re-raised only after the invocation has been disposed.
       if (interrupted || (exitCode !== 0 && exitCode !== 1)) {
         process.exitCode = exitCode;
         return;
@@ -1206,7 +1292,7 @@ export async function runVitest(
     process.exitCode = failedExitCode;
   } finally {
     try {
-      await workers?.dispose().catch((error: unknown) => {
+      await workers?.dispose({ interrupted: Boolean(interrupted) }).catch((error: unknown) => {
         process.exitCode = vitestInfrastructureExitCode(Number(process.exitCode));
         console.error(error);
       });
@@ -1221,7 +1307,5 @@ export async function runVitest(
 }
 
 if (import.meta.main) {
-  // The project owner imports our spawn helpers; top-level await would deadlock
-  // its dynamic import when this module is also the native entrypoint.
   void runVitestCli("vitest", runVitest);
 }

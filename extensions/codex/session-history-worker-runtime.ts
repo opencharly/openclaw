@@ -10,12 +10,10 @@ import {
   resolveRuntimeWorkerUrl,
   WorkerTaskPool,
 } from "openclaw/plugin-sdk/process-runtime";
-import { isIncognitoSessionKey } from "openclaw/plugin-sdk/session-key-runtime";
 import { codexHistoryWorkerEntrypoint } from "./session-history-worker-entrypoint.js";
-import {
-  runCodexHistoryWorkerInput,
-  type CodexHistoryWorkerInput,
-  type CodexHistoryWorkerResult,
+import type {
+  CodexHistoryWorkerInput,
+  CodexHistoryWorkerResult,
 } from "./session-history.worker.js";
 import {
   codexHistoryRejectionReason,
@@ -35,8 +33,6 @@ const sourceNeedsBuiltFallback =
   /\.[cm]?ts$/u.test(sourceWorkerUrl.pathname) &&
   (typeof process.versions.bun === "string" ||
     resolveRuntimeWorkerArgv(sourceWorkerUrl).length === 1);
-// oxlint-disable-next-line no-warning-comments -- removal awaits Bun Worker preload resolver support.
-// TODO: Remove this fallback once Bun Workers apply resolver hooks from execArgv --import preloads.
 const historyReads = new WorkerTaskPool<CodexHistoryWorkerInput, CodexHistoryWorkerResult>({
   workerUrl: sourceNeedsBuiltFallback
     ? resolveRuntimeWorkerUrl({
@@ -45,8 +41,6 @@ const historyReads = new WorkerTaskPool<CodexHistoryWorkerInput, CodexHistoryWor
       })
     : sourceWorkerUrl,
   workerClass: "reader",
-  // Published plugin supports older hosts that only understand numeric sizing.
-  maxWorkers: 1,
 });
 
 export async function projectCodexSettledHistoryInWorker(
@@ -94,6 +88,8 @@ export async function projectCodexSettledHistoryInWorker(
     mirroredMessages: target.mirroredMessages,
     settledMessages: target.settledMessages,
     turnId: target.turnId,
+    ...(target.promptIdentity ? { promptIdentity: target.promptIdentity } : {}),
+    ...(target.promptSuppressed ? { promptSuppressed: true } : {}),
   };
   if (resolved.kind === "sqlite") {
     try {
@@ -107,10 +103,7 @@ export async function projectCodexSettledHistoryInWorker(
             physicalSource,
             evidence,
           };
-          // Legacy process-held incognito cannot be reopened in another worker.
-          const result = isIncognitoSessionKey(captured.sessionKey)
-            ? await runCodexHistoryWorkerInput(input)
-            : await historyReads.run(input, { timeoutMs: 60_000, signal });
+          const result = await historyReads.run(input, { timeoutMs: 60_000, signal });
           return { value: result.result, version: result.version };
         },
         signal,

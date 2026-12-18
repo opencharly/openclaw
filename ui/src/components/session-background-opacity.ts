@@ -14,7 +14,8 @@ function contrast(first: Rgb, second: Rgb): number {
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
 }
 
-/** Bound every possible image pixel, not a sparse sample of a particular photograph. */
+export const BACKGROUND_IMAGE_OPACITY_CAP = 0.32;
+
 export function backgroundImageOpacityLimit(
   surface: Rgb,
   foregrounds: readonly Rgb[],
@@ -31,15 +32,12 @@ export function backgroundImageOpacityLimit(
   };
   const preservesContrast = (opacity: number) =>
     foregrounds.every((foreground) => {
-      // Preserve an imported palette's existing contrast when it is already below AA.
       const target = Math.min(minimumContrast, contrast(surface, composite(foreground, surface)));
       const extremes = [0, 255].map((channel) =>
         surface.map((value) => value * (1 - opacity) + channel * opacity),
       );
       const low = luminance(extremes[0]!);
       const high = luminance(extremes[1]!);
-      // Alpha text changes with the image too. Bound both ranges rather than
-      // treating a color composited against the plain canvas as fixed.
       const textLow = luminance(composite(foreground, extremes[0]!));
       const textHigh = luminance(composite(foreground, extremes[1]!));
       if (textLow <= high && textHigh >= low) {
@@ -50,7 +48,7 @@ export function backgroundImageOpacityLimit(
         : (low + 0.05) / (textHigh + 0.05) >= target;
     });
   let low = 0;
-  let high = 0.32;
+  let high = BACKGROUND_IMAGE_OPACITY_CAP;
   for (let step = 0; step < 16; step++) {
     const middle = (low + high) / 2;
     if (preservesContrast(middle)) {

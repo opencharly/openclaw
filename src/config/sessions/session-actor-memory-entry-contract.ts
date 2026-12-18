@@ -3,15 +3,35 @@ import type {
   DeleteSessionEntryLifecycleResult,
   ResetSessionEntryLifecycleResult,
   SessionResetBoundaryWrite,
+  SessionLifecycleArtifactCleanupParams,
 } from "./session-accessor.lifecycle-types.js";
 import type { SessionEntryCreateWithTranscriptContext } from "./session-accessor.types.js";
+import type { SessionEntryKeySelection } from "./session-entry-key-selection.js";
 import type { SessionEntryPatchOperation } from "./session-entry-patch-operation.js";
 import type { SessionEntryPatchCommit } from "./session-entry-patch.types.js";
 import type { SessionOwnerAssignment } from "./session-entry-provenance.js";
 import type { SessionEntryProjection } from "./session-entry-snapshot-values.js";
+import type { SessionMaintenancePreservationSnapshot } from "./store-maintenance-preserve-snapshot.types.js";
+import type { ResolvedSessionMaintenanceConfig } from "./store-maintenance.js";
 import type { InternalSessionEntry as SessionEntry } from "./types.js";
 
+export type MemoryLifecycleArtifactInput = Pick<
+  SessionLifecycleArtifactCleanupParams,
+  | "sessionKeySegmentPrefix"
+  | "transcriptContentMarker"
+  | "orphanTranscriptMinAgeMs"
+  | "pluginOwnerId"
+> & { nowMs: number };
+export type MemoryLifecycleArtifactPlan = {
+  entries: Array<{ sessionKey: string; expected: SessionEntry }>;
+  windows: Array<{ sessionKey: string; sessionId: string }>;
+};
+
 export type SessionActorMemoryEntryReads = {
+  "session.lifecycle.artifacts": {
+    input: MemoryLifecycleArtifactInput;
+    output: MemoryLifecycleArtifactPlan;
+  };
   "session.entry.creation": {
     input: { label?: string };
     output: SessionEntryCreateWithTranscriptContext;
@@ -28,6 +48,7 @@ export type SessionActorMemoryEntryReads = {
     input: {
       projection?: SessionEntryProjection;
       sessionKeys?: readonly string[];
+      keySelection?: SessionEntryKeySelection;
       includeSessionWindowOwner?: string;
       includeLabelOwners?: string;
     };
@@ -35,7 +56,6 @@ export type SessionActorMemoryEntryReads = {
   };
 };
 
-/** Prepared overwrites compare the actual entry; typed patches need no read round trip. */
 type SessionActorMemoryEntryReplacement = {
   sessionKey: string;
   expected: SessionEntry | undefined;
@@ -44,6 +64,12 @@ type SessionActorMemoryEntryReplacement = {
   label?: string;
   owner?: SessionOwnerAssignment;
   transcriptEvents?: readonly unknown[];
+};
+
+export type SessionActorMemoryMaintenance = {
+  config: ResolvedSessionMaintenanceConfig;
+  preservation: SessionMaintenancePreservationSnapshot;
+  activeSessionKey?: string;
 };
 
 export type SessionActorMemoryEntryWrites = {
@@ -62,6 +88,7 @@ export type SessionActorMemoryEntryWrites = {
   "session.entry.patch": {
     input: {
       operation: SessionEntryPatchOperation;
+      maintenance?: SessionActorMemoryMaintenance;
       fallbackEntry?: SessionEntry;
       preserveActivity?: boolean;
       replaceEntry?: boolean;
@@ -69,10 +96,7 @@ export type SessionActorMemoryEntryWrites = {
       consumePendingReset?: boolean;
       prepareIf?: { kind: "live-model-switch-pending" };
       expected?: { entry: SessionEntry | undefined };
-      guards?: Pick<
-        SessionEntryPatchCommit,
-        "shouldCommitIf" | "cliHistory" | "conversation" | "sources"
-      >;
+      guards?: Pick<SessionEntryPatchCommit, "shouldCommitIf" | "conversation" | "sources">;
     };
     output: SessionEntry | undefined;
   };
@@ -81,13 +105,18 @@ export type SessionActorMemoryEntryWrites = {
     output: SessionEntry | undefined;
   };
   "session.entry.replacements": {
-    input: { replacements: readonly SessionActorMemoryEntryReplacement[] };
+    input: {
+      replacements: readonly SessionActorMemoryEntryReplacement[];
+      consumePendingReset?: boolean;
+      maintenance?: SessionActorMemoryMaintenance;
+    };
     output: { removedSessionKeys: string[]; updatedSessionKeys: string[] };
   };
   "session.lifecycle.reset": {
     input: {
       expected: SessionEntry | undefined;
       nextEntry: SessionEntry;
+      relatedReplacements?: readonly SessionActorMemoryEntryReplacement[];
       routeContext?: ConversationRouteContext | null;
       resetBoundary?: SessionResetBoundaryWrite;
     };
@@ -103,8 +132,26 @@ export type SessionActorMemoryEntryWrites = {
     output: DeleteSessionEntryLifecycleResult;
   };
   "session.lifecycle.reclaim": {
-    input: { entries: readonly { sessionKey: string; expected: SessionEntry }[] };
-    output: { removedSessionKeys: string[] };
+    input: {
+      retainedMcpSessionIds?: readonly string[];
+      entries: readonly {
+        sessionKey: string;
+        expected: SessionEntry;
+        requiresMissingTranscript?: true;
+      }[];
+      archives?: readonly { sessionKey: string; expected: SessionEntry; entry: SessionEntry }[];
+      artifacts?: {
+        input: MemoryLifecycleArtifactInput;
+        windows: MemoryLifecycleArtifactPlan["windows"];
+      };
+    };
+    output: {
+      removedSessionKeys: string[];
+      archivedSessionKeys: string[];
+      retiredMcpSessionIds?: string[];
+      beforeCount: number;
+      afterCount: number;
+    };
   };
 };
 

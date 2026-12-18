@@ -17,6 +17,11 @@ import {
 } from "../../state/openclaw-agent-db.js";
 import { getReplyPayloadMetadata } from "../reply-payload.js";
 import { markCompleteReplyConfig } from "./get-reply-fast-path.test-support.js";
+import {
+  createNativeModelCatalog,
+  createNativeSlashFixture,
+  nativeCommand as buildNativeCommandCtx,
+} from "./get-reply-native-slash-fast-path.test-fixtures.js";
 import { buildTestCtx } from "./test-ctx.js";
 import type { TypingController } from "./typing.js";
 
@@ -25,7 +30,6 @@ const { handleCommandsMock, buildStatusReplyMock } = vi.hoisted(() => ({
   buildStatusReplyMock: vi.fn(),
 }));
 
-// Runtime eligibility belongs to the published-owner tests; these cases exercise its consumers.
 vi.mock("../../agents/model-runtime-choice.js", () => ({
   preparePublishedModelRuntimeChoice: vi.fn<
     typeof import("../../agents/model-runtime-choice.js").preparePublishedModelRuntimeChoice
@@ -69,61 +73,13 @@ const runtimeCliBackends = [
   },
 ];
 
-const createTypingController = (): TypingController => ({
-  onReplyStart: async () => {},
-  startTypingLoop: async () => {},
-  startTypingOnText: async () => {},
-  refreshTypingTtl: () => {},
-  isActive: () => false,
-  markRunComplete: () => {},
-  markDispatchIdle: () => {},
-  cleanup: vi.fn(),
-});
-
-type NativeSlashFastReplyParams = Parameters<typeof maybeResolveNativeSlashCommandFastReply>[0];
-type NativeSlashFastReplyDefaultKey =
-  | "agentDir"
-  | "agentCfg"
-  | "defaultProvider"
-  | "defaultModel"
-  | "aliasIndex"
-  | "provider"
-  | "model"
-  | "workspaceDir";
+const createTypingController = (): TypingController =>
+  createNativeSlashFixture("", maybeResolveNativeSlashCommandFastReply).typing;
 
 function runTestNativeSlashFastReply(
-  overrides: Omit<NativeSlashFastReplyParams, NativeSlashFastReplyDefaultKey> &
-    Partial<Pick<NativeSlashFastReplyParams, NativeSlashFastReplyDefaultKey>>,
+  overrides: Parameters<ReturnType<typeof createNativeSlashFixture>["run"]>[0],
 ) {
-  return maybeResolveNativeSlashCommandFastReply({
-    agentDir: "/tmp/agent",
-    agentCfg: undefined,
-    defaultProvider: "openai",
-    defaultModel: "gpt-5.5",
-    aliasIndex: { byKey: new Map(), byAlias: new Map() },
-    provider: "openai",
-    model: "gpt-5.5",
-    workspaceDir: "/tmp/workspace",
-    ...overrides,
-  });
-}
-
-function buildNativeCommandCtx(body: string, overrides: Parameters<typeof buildTestCtx>[0] = {}) {
-  const authorized = overrides.CommandAuthorized ?? true;
-  return buildTestCtx({
-    Body: body,
-    CommandBody: body,
-    CommandSource: "native",
-    CommandAuthorized: authorized,
-    CommandTurn: {
-      kind: "native",
-      source: "native",
-      authorized,
-      commandName: body.slice(1).split(/\s+/, 1)[0] ?? "",
-      body,
-    },
-    ...overrides,
-  });
+  return createNativeSlashFixture("", maybeResolveNativeSlashCommandFastReply).run(overrides);
 }
 
 describe("maybeResolveNativeSlashCommandFastReply", () => {
@@ -136,24 +92,8 @@ describe("maybeResolveNativeSlashCommandFastReply", () => {
         throw new Error("native command attempted synchronous CLI setup discovery");
       },
     });
-    // Keep scoped thinking reads on the same catalog fixture as model selection.
     const catalogSnapshot: ModelCatalogSnapshot = {
-      entries: [
-        {
-          id: "gpt-5.5",
-          name: "GPT",
-          provider: "openai",
-          contextWindow: 400_000,
-          reasoning: false,
-        },
-        {
-          id: "claude-fable-5",
-          name: "Fable",
-          provider: "anthropic",
-          contextWindow: 1_000_000,
-          reasoning: false,
-        },
-      ],
+      entries: createNativeModelCatalog(),
       routeVariants: [],
     };
     vi.spyOn(preparedModelCatalog, "loadPreparedModelCatalogSnapshot").mockResolvedValue(
@@ -193,15 +133,28 @@ describe("maybeResolveNativeSlashCommandFastReply", () => {
         CommandTargetSessionKey: "agent:main:telegram:123",
       }),
       cfg: markCompleteReplyConfig(resolvedConfig),
-      agentId: "main",
       agentCfg: config?.agents?.defaults,
-      commandAuthorized: true,
       typing,
       preparedModelCatalog: preparedCatalog,
     });
 
     return { result, typing, storePath: resolvedConfig.session?.store };
   }
+
+  it.each(["[example] /help", "Ada: /help"])(
+    "does not admit wrapped canonical text to the native fast path: %j",
+    async (body) => {
+      handleCommandsMock.mockResolvedValue({ shouldContinue: false, reply: { text: "help" } });
+      const result = await runTestNativeSlashFastReply({
+        ctx: buildNativeCommandCtx(body, { SenderName: "Ada" }),
+        cfg: markCompleteReplyConfig({
+          session: { store: path.join(tempDirs.make("openclaw-wrapped-native-"), "sessions.json") },
+        }),
+      });
+      expect(result).toEqual({ handled: false });
+      expect(handleCommandsMock).not.toHaveBeenCalled();
+    },
+  );
 
   it("persists a native exec node selection before model dispatch", async () => {
     const { result, storePath } = await resolveNativeDirectiveCommand(
@@ -255,7 +208,7 @@ describe("maybeResolveNativeSlashCommandFastReply", () => {
       `/model openai/gpt-5.5 --runtime codex -s`,
       {
         session: { store: storePath },
-        agents: { defaults: { models: { "openai/gpt-5.5": {} } } },
+        agents: { defaults: { model: "openai/gpt-5.5", models: { "openai/gpt-5.5": {} } } },
       },
       { shouldContinue: true },
     );
@@ -271,6 +224,44 @@ describe("maybeResolveNativeSlashCommandFastReply", () => {
       storePath,
     })?.entry;
     expect(sessionEntry).toMatchObject({ agentRuntimeOverride: "codex" });
+  });
+
+  it.each([
+    ["unquoted", "/model openrouter/free"],
+    ["quoted", '/model "openrouter/free"'],
+  ])("applies %s native model selection before agent continuation", async (_kind, command) => {
+    const storePath = path.join(tempDirs.make("openclaw-native-quoted-model-"), "sessions.json");
+    const modelCatalog: ModelCatalogSnapshot = {
+      entries: [
+        {
+          provider: "openrouter",
+          id: "free",
+          name: "OpenRouter Free",
+          api: "openai-completions",
+          baseUrl: "http://127.0.0.1:11434",
+          reasoning: false,
+          contextWindow: 32768,
+        },
+      ],
+      routeVariants: [],
+    };
+    const { result } = await resolveNativeDirectiveCommand(
+      command,
+      {
+        session: { store: storePath },
+        agents: { defaults: { models: { "openrouter/free": {} } } },
+      },
+      { shouldContinue: true },
+      modelCatalog,
+    );
+
+    expect(result).toMatchObject({
+      handled: true,
+      reply: { text: expect.stringContaining("openrouter/free") },
+    });
+    expect(
+      loadExactSessionEntry({ sessionKey: "agent:main:telegram:123", storePath })?.entry,
+    ).toMatchObject({ providerOverride: "openrouter", modelOverride: "openrouter/free" });
   });
 
   it("applies native model selections using the admitted catalog without rediscovery", async () => {
@@ -397,78 +388,85 @@ describe("maybeResolveNativeSlashCommandFastReply", () => {
     expect(getReplyPayloadMetadata(result.reply)?.deliverDespiteSourceReplySuppression).toBe(true);
   });
 
-  it.each(["/compact", "/context json"])(
-    "resolves the selected model context for %s",
-    async (body) => {
-      handleCommandsMock.mockResolvedValueOnce({
-        shouldContinue: false,
-        reply: { text: "⚙️ Compacted" },
-      });
+  it.each(["/context json"])("resolves the selected model context for %s", async (body) => {
+    handleCommandsMock.mockResolvedValueOnce({
+      shouldContinue: false,
+      reply: { text: "⚙️ Compacted" },
+    });
 
-      const storePath = path.join(tempDirs.make("openclaw-native-override-"), "sessions.json");
-      await replaceSessionEntry(
-        { agentId: "main", sessionKey: "agent:main:main", storePath },
+    const storePath = path.join(tempDirs.make("openclaw-native-override-"), "sessions.json");
+    await replaceSessionEntry(
+      { agentId: "main", sessionKey: "agent:main:main", storePath },
+      {
+        sessionId: "fable-session",
+        updatedAt: Date.now(),
+        providerOverride: "anthropic",
+        modelOverride: "claude-fable-5",
+        modelOverrideSource: "user",
+        contextTokens: 1_000_000,
+        agentRuntimeOverride: "claude-cli",
+        thinkingLevel: "off",
+      },
+    );
+
+    const typing = createTypingController();
+    const result = await runTestNativeSlashFastReply({
+      ctx: buildNativeCommandCtx(body, {
+        SessionKey: "telegram:slash:123",
+        CommandTargetSessionKey: "agent:main:main",
+      }),
+      cfg: markCompleteReplyConfig(
         {
-          sessionId: "fable-session",
-          updatedAt: Date.now(),
-          providerOverride: "anthropic",
-          modelOverride: "claude-fable-5",
-          modelOverrideSource: "user",
-          contextTokens: 1_000_000,
-          agentRuntimeOverride: "claude-cli",
-          thinkingLevel: "off",
-        },
-      );
+          session: { store: storePath },
+        } as OpenClawConfig,
+        { runtimeMode: "full" },
+      ),
+      typing,
+    });
 
-      const typing = createTypingController();
-      const result = await runTestNativeSlashFastReply({
-        ctx: buildNativeCommandCtx(body, {
-          SessionKey: "telegram:slash:123",
-          CommandTargetSessionKey: "agent:main:main",
-        }),
-        cfg: markCompleteReplyConfig(
-          {
-            session: { store: storePath },
-          } as OpenClawConfig,
-          { runtimeMode: "full" },
-        ),
-        agentId: "main",
-        agentCfg: undefined,
-        commandAuthorized: true,
-        typing,
-      });
+    expect(result.handled).toBe(true);
+    expect(handleCommandsMock).toHaveBeenCalledOnce();
+    const call = handleCommandsMock.mock.calls[0]?.[0] as
+      | { provider?: string; model?: string; contextTokens?: number }
+      | undefined;
+    expect(call?.provider).toBe("anthropic");
+    expect(call?.model).toMatch(/claude-fable-5/);
+    expect(call?.contextTokens).toBe(1_000_000);
+    expect(typing.cleanup).toHaveBeenCalledTimes(1);
+  });
 
-      expect(result.handled).toBe(true);
-      expect(handleCommandsMock).toHaveBeenCalledOnce();
-      const call = handleCommandsMock.mock.calls[0]?.[0] as
-        | { provider?: string; model?: string; contextTokens?: number }
-        | undefined;
-      // The selected model owns the context budget forwarded into command handling.
-      expect(call?.provider).toBe("anthropic");
-      expect(call?.model).toMatch(/claude-fable-5/);
-      expect(call?.contextTokens).toBe(1_000_000);
-      expect(typing.cleanup).toHaveBeenCalledTimes(1);
-    },
-  );
-
-  it.each([
-    { source: "auto" as const, locked: false, expectedProvider: "openai" },
-    { source: "auto" as const, locked: false, activeFallback: true, expectedProvider: "anthropic" },
+  it.each<{
+    source: "auto" | "user";
+    locked: boolean;
+    expectedProvider: string;
+    activeFallback?: boolean;
+    transportAuthorized?: boolean;
+    approvedByPolicy?: boolean;
+    allowed?: string[];
+    agentAllowed?: string[];
+    targetAgentId?: string;
+    agentCap?: number;
+    overrideProvider?: string;
+    overrideModel?: string;
+    expectedContextTokens?: number;
+  }>([
+    { source: "auto", locked: false, expectedProvider: "openai" },
+    { source: "auto", locked: false, activeFallback: true, expectedProvider: "anthropic" },
     {
-      source: "user" as const,
+      source: "user",
       locked: false,
       transportAuthorized: false,
       approvedByPolicy: true,
       expectedProvider: "anthropic",
     },
     {
-      source: "user" as const,
+      source: "user",
       locked: true,
       allowed: ["openai/*"],
       expectedProvider: "anthropic",
     },
     {
-      source: "user" as const,
+      source: "user",
       locked: false,
       allowed: ["openai/*"],
       agentAllowed: ["anthropic/claude-fable-5"],
@@ -483,14 +481,12 @@ describe("maybeResolveNativeSlashCommandFastReply", () => {
     "uses only user-selected or locked session overrides ($source, locked=$locked)",
     async (testCase) => {
       const { source, locked, expectedProvider } = testCase;
-      const transportAuthorized =
-        ("transportAuthorized" in testCase ? testCase.transportAuthorized : undefined) ?? true;
+      const transportAuthorized = testCase.transportAuthorized ?? true;
       handleCommandsMock.mockResolvedValueOnce({
         shouldContinue: false,
         reply: { text: "compacted" },
       });
-      const targetAgentId =
-        ("targetAgentId" in testCase ? testCase.targetAgentId : undefined) ?? "main";
+      const targetAgentId = testCase.targetAgentId ?? "main";
       const targetSessionKey = `agent:${targetAgentId}:main`;
       const storePath = path.join(tempDirs.make("openclaw-native-source-"), "sessions.json");
       await replaceSessionEntry(
@@ -498,14 +494,13 @@ describe("maybeResolveNativeSlashCommandFastReply", () => {
         {
           sessionId: "selected-session",
           updatedAt: Date.now(),
-          providerOverride:
-            "overrideProvider" in testCase ? testCase.overrideProvider : "anthropic",
-          modelOverride: "overrideModel" in testCase ? testCase.overrideModel : "claude-fable-5",
+          providerOverride: testCase.overrideProvider ?? "anthropic",
+          modelOverride: testCase.overrideModel ?? "claude-fable-5",
           modelOverrideSource: source,
           modelSelectionLocked: locked,
           contextTokens: 1_000_000,
           thinkingLevel: "off",
-          ...("activeFallback" in testCase
+          ...(testCase.activeFallback
             ? {
                 modelOverrideFallbackOriginProvider: "openai",
                 modelOverrideFallbackOriginModel: "gpt-5.5",
@@ -527,24 +522,22 @@ describe("maybeResolveNativeSlashCommandFastReply", () => {
         cfg: markCompleteReplyConfig(
           {
             session: { store: storePath },
-            ...("approvedByPolicy" in testCase
+            ...(testCase.approvedByPolicy
               ? { commands: { allowFrom: { "*": ["approved-sender"] } } }
               : {}),
-            ...("allowed" in testCase
+            ...(testCase.allowed
               ? {
                   agents: {
                     defaults: {
                       model: { primary: "openai/gpt-5.5" },
                       modelPolicy: { allow: testCase.allowed },
                     },
-                    ...("agentAllowed" in testCase
+                    ...(testCase.agentAllowed
                       ? {
                           entries: {
                             [targetAgentId]: {
                               modelPolicy: { allow: testCase.agentAllowed },
-                              ...("agentCap" in testCase
-                                ? { contextTokens: testCase.agentCap }
-                                : {}),
+                              contextTokens: testCase.agentCap,
                             },
                           },
                         }
@@ -557,7 +550,6 @@ describe("maybeResolveNativeSlashCommandFastReply", () => {
         ),
         agentId: targetAgentId,
         commandAuthorized: transportAuthorized,
-        typing: createTypingController(),
       });
 
       expect(result.handled).toBe(true);
@@ -565,21 +557,12 @@ describe("maybeResolveNativeSlashCommandFastReply", () => {
         provider: expectedProvider,
         model: expectedProvider === "openai" ? "gpt-5.5" : "claude-fable-5",
         contextTokens:
-          "expectedContextTokens" in testCase
-            ? testCase.expectedContextTokens
-            : expectedProvider === "openai"
-              ? 200_000
-              : 1_000_000,
+          testCase.expectedContextTokens ?? (expectedProvider === "openai" ? 200_000 : 1_000_000),
       });
     },
   );
 
-  it("handles authorized text slash commands before model dispatch", async () => {
-    handleCommandsMock.mockResolvedValueOnce({
-      shouldContinue: false,
-      reply: { text: "Trajectory exports can include prompts." },
-    });
-
+  function runTextSlash(route: Parameters<typeof buildTestCtx>[0], prefix: string) {
     const typing = createTypingController();
     const ctx = buildTestCtx({
       Body: "/export-trajectory bundle",
@@ -587,11 +570,7 @@ describe("maybeResolveNativeSlashCommandFastReply", () => {
       CommandBody: "/export-trajectory bundle",
       CommandSource: "text",
       CommandAuthorized: true,
-      SessionKey: "agent:dev:webchat",
-      Provider: "webchat",
-      Surface: "webchat",
-      OriginatingChannel: "webchat",
-      ChatType: "direct",
+      ...route,
       CommandTurn: {
         kind: "text-slash",
         source: "text",
@@ -601,17 +580,36 @@ describe("maybeResolveNativeSlashCommandFastReply", () => {
       },
     });
 
-    const result = await runTestNativeSlashFastReply({
+    const pending = runTestNativeSlashFastReply({
       ctx,
       cfg: markCompleteReplyConfig({
         session: {
-          store: path.join(tempDirs.make("openclaw-text-slash-"), "sessions.json"),
+          store: path.join(tempDirs.make(prefix), "sessions.json"),
         },
       } as OpenClawConfig),
       agentId: "dev",
-      commandAuthorized: true,
       typing,
     });
+    return { typing, pending };
+  }
+
+  it("handles authorized text slash commands before model dispatch", async () => {
+    handleCommandsMock.mockResolvedValueOnce({
+      shouldContinue: false,
+      reply: { text: "Trajectory exports can include prompts." },
+    });
+
+    const { typing, pending } = runTextSlash(
+      {
+        SessionKey: "agent:dev:webchat",
+        Provider: "webchat",
+        Surface: "webchat",
+        OriginatingChannel: "webchat",
+        ChatType: "direct",
+      },
+      "openclaw-text-slash-",
+    );
+    const result = await pending;
 
     expect(handleCommandsMock).toHaveBeenCalledTimes(1);
     expect(result).toEqual({
@@ -628,37 +626,16 @@ describe("maybeResolveNativeSlashCommandFastReply", () => {
   });
 
   it("leaves external text slash commands on the canonical session path", async () => {
-    const typing = createTypingController();
-    const ctx = buildTestCtx({
-      Body: "/export-trajectory bundle",
-      BodyForCommands: "/export-trajectory bundle",
-      CommandBody: "/export-trajectory bundle",
-      CommandSource: "text",
-      CommandAuthorized: true,
-      SessionKey: "agent:dev:telegram:group:123",
-      Provider: "telegram",
-      Surface: "telegram",
-      ChatType: "group",
-      CommandTurn: {
-        kind: "text-slash",
-        source: "text",
-        authorized: true,
-        commandName: "export-trajectory",
-        body: "/export-trajectory bundle",
+    const { typing, pending } = runTextSlash(
+      {
+        SessionKey: "agent:dev:telegram:group:123",
+        Provider: "telegram",
+        Surface: "telegram",
+        ChatType: "group",
       },
-    });
-
-    const result = await runTestNativeSlashFastReply({
-      ctx,
-      cfg: markCompleteReplyConfig({
-        session: {
-          store: path.join(tempDirs.make("openclaw-external-text-slash-"), "sessions.json"),
-        },
-      } as OpenClawConfig),
-      agentId: "dev",
-      commandAuthorized: true,
-      typing,
-    });
+      "openclaw-external-text-slash-",
+    );
+    const result = await pending;
 
     expect(result).toEqual({ handled: false });
     expect(handleCommandsMock).not.toHaveBeenCalled();
@@ -695,9 +672,7 @@ describe("maybeResolveNativeSlashCommandFastReply", () => {
           ? { commands: { allowFrom: { "*": ["approved-sender"] } } }
           : {}),
       } as OpenClawConfig),
-      agentId: "main",
       commandAuthorized: authorized,
-      typing: createTypingController(),
     });
 
     expect(result).toEqual({
@@ -734,9 +709,6 @@ describe("maybeResolveNativeSlashCommandFastReply", () => {
         CommandTargetSessionKey: sessionKey,
       }),
       cfg: markCompleteReplyConfig({ session: { store: storePath } } as OpenClawConfig),
-      agentId: "main",
-      commandAuthorized: true,
-      typing: createTypingController(),
     });
 
     expect(result).toEqual({
@@ -758,7 +730,6 @@ describe("maybeResolveNativeSlashCommandFastReply", () => {
       sessionId: "session-1",
       updatedAt: 1,
       lastInteractionAt: 1,
-      channel: "old-channel",
     } as SessionEntry);
     handleCommandsMock.mockImplementationOnce(async (params: { sessionEntry?: unknown }) => {
       const persisted = loadSessionEntry({ sessionKey, storePath });
@@ -767,10 +738,10 @@ describe("maybeResolveNativeSlashCommandFastReply", () => {
         sessionStartedAt: 100,
         updatedAt: 100,
         lastInteractionAt: 100,
-        channel: "telegram",
       };
       expect(params.sessionEntry).toMatchObject(initialized);
       expect(persisted).toMatchObject(initialized);
+      expect(persisted).not.toHaveProperty("channel");
       return { shouldContinue: false, reply: { text: "ok" } };
     });
     const nowSpy = vi.spyOn(Date, "now").mockReturnValue(100);
@@ -782,9 +753,6 @@ describe("maybeResolveNativeSlashCommandFastReply", () => {
           CommandTargetSessionKey: sessionKey,
         }),
         cfg: markCompleteReplyConfig({ session: { store: storePath } } as OpenClawConfig),
-        agentId: "main",
-        commandAuthorized: true,
-        typing: createTypingController(),
       });
     } finally {
       nowSpy.mockRestore();

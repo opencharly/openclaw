@@ -17,12 +17,10 @@ import {
   NODE_WORKER_STATUS_WAIT_VERSION,
   resolveNodeWorkerExecutionIssue,
 } from "../../infra/node-runner-inventory.js";
-import type { SpawnResult } from "../../process/exec.js";
 import { getGatewayRestartDrainSignal } from "../../process/gateway-work-admission.js";
 import {
   nodeWorkerPlanHash,
   NODE_WORKER_STATUS_WAIT_MAX_MS,
-  parseNodeWorkerLaunchInput,
   parseNodeWorkerSupervisorReceipt,
   type NodeWorkerLaunchInput,
   type NodeWorkerSupervisorIdentity,
@@ -33,6 +31,7 @@ import {
   parseWorkerAdmissionDeadlineResult,
   WORKER_ADMISSION_DEADLINE_MS,
 } from "../../worker/worker-connection-contract.js";
+import { WorkerNodeLostError } from "../../worker/worker-node-loss.js";
 import { measureWorkerProcessTurnBytes } from "../../worker/worker-process-protocol.js";
 import { buildNodeInvokeRequest, serializeNodeEvent } from "../node-invoke-request.js";
 import type {
@@ -40,13 +39,18 @@ import type {
   NodeWorkerSupervisorTransport,
 } from "../node-registry-private.js";
 import { raceNodeWorkerOperation } from "./node-worker-abort.js";
-import { WorkerRunnerCapacityError, WorkerRunnerUnavailableError } from "./tunnel-contract.js";
+import {
+  WorkerRunnerCapacityError,
+  WorkerRunnerUnavailableError,
+  type WorkerTurnProcessResult,
+} from "./tunnel-contract.js";
 import { boundedWorkerError } from "./worker-error.js";
 
 export function nodeWorkerSpawnResultFromReceipt(
   receipt: TerminalNodeWorkerSupervisorReceipt,
-): SpawnResult {
+): WorkerTurnProcessResult {
   return {
+    ...(receipt.state === "interrupted" ? { nodeLoss: new WorkerNodeLostError() } : {}),
     stdout: receipt.state === "completed" ? receipt.resultJson : "",
     stderr: receipt.state === "completed" ? "" : receipt.errorText,
     code: receipt.state === "completed" ? 0 : 1,
@@ -61,8 +65,6 @@ const DEFAULT_POLL_INTERVAL_MS = 250;
 const MAX_RETRY_DELAY_MS = 2_000;
 const DEFAULT_CANCELLATION_TIMEOUT_MS = 30_000;
 const DEFAULT_AVAILABILITY_TIMEOUT_MS = 10_000;
-// Five 120s admission windows cover about ten minutes, still capped by the caller.
-// Use the node host's exponential reconnect cadence plus worker reconnect jitter.
 const MAX_ADMISSION_ATTEMPTS = 5;
 const ADMISSION_REARM_BACKOFF = { initialMs: 1_000, maxMs: 30_000, factor: 2, jitter: 0.1 };
 
@@ -89,6 +91,7 @@ type DeviceWorkerLaunchRequest = {
   timeoutMs: number;
   credentialExpiresAtMs?: number;
   signal?: AbortSignal;
+  cancellationSignal?: AbortSignal;
   onDispatchReady?: () => void;
 };
 
@@ -96,9 +99,6 @@ type NodeWorkerLaunchAdapterOptions = {
   getTransport: () => NodeWorkerSupervisorTransport | undefined;
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
-  rpcTimeoutMs?: number;
-  pollIntervalMs?: number;
-  cancellationTimeoutMs?: number;
 };
 
 type OperationDeadline = {
@@ -120,16 +120,6 @@ function isTerminalReceipt(
   receipt: NodeWorkerSupervisorReceipt,
 ): receipt is TerminalNodeWorkerSupervisorReceipt {
   return receipt.state !== "pending" && receipt.state !== "running";
-}
-
-function snapshotLaunchInput(input: NodeWorkerLaunchInput): NodeWorkerLaunchInput {
-  let encoded: string;
-  try {
-    encoded = JSON.stringify(input);
-  } catch {
-    throw new Error("node worker launch input is not serializable");
-  }
-  return parseNodeWorkerLaunchInput(encoded);
 }
 
 function rearmNodeWorkerLaunchInput(
@@ -155,8 +145,6 @@ export function measureNodeWorkerLaunchBytes(nodeId: string, input: NodeWorkerLa
   )
     ? { ...input, idleRetention: true as const }
     : input;
-  // Re-arms replace a UUID with a SHA-256 hex turn ID. Measure both without changing
-  // the original plan; the registry bounds timeouts and always generates UUID request IDs.
   return Math.max(
     ...[measured, rearmNodeWorkerLaunchInput(measured, 1)].flatMap((attempt) => [
       Buffer.byteLength(
@@ -251,8 +239,6 @@ function createDeadline(params: {
   return {
     signal,
     remainingMs: () => {
-      // Clock reads can observe expiry before timers run. Publish the same abort,
-      // synchronizing the parent first so a launch timeout retains precedence.
       params.parent?.remainingMs();
       const remainingMs = Math.max(0, expiresAtMs - params.now());
       if (remainingMs === 0) {
@@ -267,9 +253,6 @@ function createDeadline(params: {
 export function createNodeWorkerLaunchAdapter(options: NodeWorkerLaunchAdapterOptions) {
   const now = options.now ?? Date.now;
   const sleep = options.sleep ?? sleepWithAbort;
-  const rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
-  const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
-  const cancellationTimeoutMs = options.cancellationTimeoutMs ?? DEFAULT_CANCELLATION_TIMEOUT_MS;
 
   const findNode = async (params: {
     transport: NodeWorkerSupervisorTransport;
@@ -328,11 +311,7 @@ export function createNodeWorkerLaunchAdapter(options: NodeWorkerLaunchAdapterOp
         "device worker node transport is unavailable",
       );
     }
-    // The deadline is the sole expiry authority unless the per-RPC budget binds first.
-    // A second timer armed at the same expiry makes "retryable RPC timeout" versus
-    // "terminal deadline" a scheduling race, and the retryable branch then funds another
-    // attempt out of a residual budget too small to complete it.
-    const rpcBudgetMs = Math.min(rpcTimeoutMs, remainingMs);
+    const rpcBudgetMs = Math.min(DEFAULT_RPC_TIMEOUT_MS, remainingMs);
     const rpcController = rpcBudgetMs < remainingMs ? new AbortController() : undefined;
     const rpcTimer = rpcController
       ? setTimeout(() => rpcController.abort(new Error("node worker RPC timed out")), rpcBudgetMs)
@@ -361,8 +340,6 @@ export function createNodeWorkerLaunchAdapter(options: NodeWorkerLaunchAdapterOp
           "node worker idle retention is unavailable",
         );
       }
-      // A retained environment already owns its slot. The node arbitrates new physical
-      // launches atomically; its advertised free-slot count cannot reject turn reuse.
       const statusWait = node.workerHost.statusWait === NODE_WORKER_STATUS_WAIT_VERSION;
       const operation = transport.invoke({
         node,
@@ -371,7 +348,6 @@ export function createNodeWorkerLaunchAdapter(options: NodeWorkerLaunchAdapterOp
           params.command === NODE_WORKER_SUPERVISOR_STATUS_COMMAND && statusWait
             ? {
                 ...params.payload,
-                // Leave time for receipt delivery and transport authority revalidation.
                 waitMs: Math.min(
                   NODE_WORKER_STATUS_WAIT_MAX_MS,
                   Math.max(1, Math.floor(rpcBudgetMs * 0.75)),
@@ -428,10 +404,11 @@ export function createNodeWorkerLaunchAdapter(options: NodeWorkerLaunchAdapterOp
   }): Promise<TerminalNodeWorkerSupervisorReceipt> => {
     const deadline = createDeadline({
       now,
-      timeoutMs: cancellationTimeoutMs,
+      timeoutMs: DEFAULT_CANCELLATION_TIMEOUT_MS,
+      signal: params.request.cancellationSignal,
       label: "node worker cancellation",
     });
-    let delayMs = pollIntervalMs;
+    let delayMs = DEFAULT_POLL_INTERVAL_MS;
     try {
       while (!deadline.signal.aborted && deadline.remainingMs() > 0) {
         if (!params.request.isCancellationAuthorized()) {
@@ -450,7 +427,7 @@ export function createNodeWorkerLaunchAdapter(options: NodeWorkerLaunchAdapterOp
             if (isTerminalReceipt(validated)) {
               return validated;
             }
-            delayMs = pollIntervalMs;
+            delayMs = DEFAULT_POLL_INTERVAL_MS;
           }
         } catch (error) {
           if (deadline.signal.aborted) {
@@ -477,7 +454,8 @@ export function createNodeWorkerLaunchAdapter(options: NodeWorkerLaunchAdapterOp
     request: DeviceWorkerLaunchRequest,
   ): Promise<TerminalNodeWorkerSupervisorReceipt> => {
     const restartSignal = getGatewayRestartDrainSignal();
-    const originalInput = snapshotLaunchInput(request.input);
+    const originalInput = { ...request.input };
+    const execAuthority = request.input.descriptor.assignment.toolAuthority.exec;
     let input = originalInput;
     const stableRequest = { ...request, input };
     let expected = expectedIdentity(input);
@@ -494,7 +472,6 @@ export function createNodeWorkerLaunchAdapter(options: NodeWorkerLaunchAdapterOp
       parent: deadline,
       label: "node worker availability",
     });
-    // Discovery and handoff use the availability grace; dispatched RPCs keep the caller budget.
     const dispatchDeadline: OperationDeadline = {
       ...deadline,
       signal: availabilityDeadline.signal,
@@ -502,7 +479,7 @@ export function createNodeWorkerLaunchAdapter(options: NodeWorkerLaunchAdapterOp
     let mayHaveLaunched = false;
     let dispatchReady = false;
     let pollStatus = false;
-    let delayMs = pollIntervalMs;
+    let delayMs = DEFAULT_POLL_INTERVAL_MS;
     const markDispatchReady = () => {
       mayHaveLaunched = true;
       if (!dispatchReady) {
@@ -547,13 +524,28 @@ export function createNodeWorkerLaunchAdapter(options: NodeWorkerLaunchAdapterOp
                     } else {
                       delete input.idleRetention;
                     }
+                    if (execAuthority?.memoryBoundary) {
+                      const { memoryBoundary: _memoryBoundary, ...hostAuthority } = execAuthority;
+                      input.descriptor = {
+                        ...input.descriptor,
+                        assignment: {
+                          ...input.descriptor.assignment,
+                          toolAuthority: {
+                            ...input.descriptor.assignment.toolAuthority,
+                            exec:
+                              node.workerHost.execMemoryBoundary === true
+                                ? execAuthority
+                                : hostAuthority,
+                          },
+                        },
+                      };
+                    }
                     expected = expectedIdentity(input);
                   },
                 }
               : {}),
             isAuthorized: Object.assign(() => {
               if (!dispatchReady) {
-                // Publish expiry through the signal; a guard throw can orphan the invoke promise.
                 availabilityDeadline.remainingMs();
               }
               return stableRequest.isDispatchAuthorized();
@@ -579,9 +571,6 @@ export function createNodeWorkerLaunchAdapter(options: NodeWorkerLaunchAdapterOp
                   ? parseWorkerAdmissionDeadlineResult(JSON.parse(validated.resultJson))
                   : undefined;
               const rearmDelayMs = computeBackoff(ADMISSION_REARM_BACKOFF, admissionAttempts);
-              // Re-arm only while the retried child still gets a full admission
-              // window on the originally minted credential; a later start is
-              // guaranteed to be rejected as credential-expired.
               const rearmAdmitsWithinCredential =
                 stableRequest.credentialExpiresAtMs === undefined ||
                 now() + rearmDelayMs + WORKER_ADMISSION_DEADLINE_MS <=
@@ -591,32 +580,23 @@ export function createNodeWorkerLaunchAdapter(options: NodeWorkerLaunchAdapterOp
                 admissionAttempts < MAX_ADMISSION_ATTEMPTS &&
                 rearmAdmitsWithinCredential
               ) {
-                // The node journal holds this attempt's reason and proves its child
-                // is gone. Re-arm only after backoff and current authority revalidation.
                 mayHaveLaunched = false;
                 await waitBeforeRetry(rearmDelayMs, deadline);
-                // Deterministic IDs make a replay of this adapter find the same journal
-                // rows, never another child for an already completed retry.
                 input = rearmNodeWorkerLaunchInput(originalInput, admissionAttempts++);
                 expected = expectedIdentity(input);
                 pollStatus = false;
-                delayMs = pollIntervalMs;
+                delayMs = DEFAULT_POLL_INTERVAL_MS;
                 continue;
               }
               return validated;
             }
             pollStatus = true;
-            delayMs = pollIntervalMs;
-            // Older node hosts retain timed polling; negotiated waits wake on durable settlement.
+            delayMs = DEFAULT_POLL_INTERVAL_MS;
             if (statusWait) {
               continue;
             }
           }
         } catch (error) {
-          // Supervisors answer INVALID_REQUEST before retaining any admission, turn, or child
-          // for a launch ID they have not seen. Launch IDs are minted per turn plan, so only an
-          // earlier dispatch in this call could have registered it; cancelling would otherwise
-          // poll a null receipt until its deadline.
           if (
             !pollStatus &&
             !launchMayAlreadyExist &&
@@ -645,14 +625,11 @@ export function createNodeWorkerLaunchAdapter(options: NodeWorkerLaunchAdapterOp
       }
     } catch (error) {
       if (restartSignal.aborted && isAgentRunRestartAbortReason(deadline.signal.reason)) {
-        // The launcher retains the durable claim; startup must stop this worker before reuse.
         throw deadline.signal.reason;
       }
       if (!dispatchReady && availabilityDeadline.signal.aborted && !deadline.signal.aborted) {
         throw new WorkerRunnerUnavailableError();
       }
-      // The node authors this result only after its durable claim stayed absent.
-      // Transport dispatch is therefore not launch ambiguity and needs no cancel.
       if (error instanceof WorkerRunnerCapacityError) {
         throw error;
       }
@@ -663,11 +640,16 @@ export function createNodeWorkerLaunchAdapter(options: NodeWorkerLaunchAdapterOp
       try {
         terminal = await cancelUntilTerminal({ request: stableRequest, expected });
       } catch (cancelError) {
-        throw new AggregateError(
+        const failure = new AggregateError(
           [error, cancelError],
           "node worker launch failed and cancellation could not be confirmed",
           { cause: cancelError },
         );
+        throw error instanceof NodeWorkerLaunchTransportError &&
+          (error.code === "DISCONNECTED" || error.code === "NOT_CONNECTED") &&
+          !request.signal?.aborted
+          ? new WorkerNodeLostError({ cause: failure })
+          : failure;
       }
       if (deadline.signal.aborted || !stableRequest.isDispatchAuthorized()) {
         return terminal;

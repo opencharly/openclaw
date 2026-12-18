@@ -1,197 +1,112 @@
+import { createHash } from "node:crypto";
+import path from "node:path";
+import { root } from "@openclaw/fs-safe/root";
 import { note } from "../../packages/terminal-core/src/note.js";
-import { formatCliCommand } from "../cli/command-format.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { formatErrorMessage } from "../infra/errors.js";
-import {
-  resolveMemoryDreamingConfig,
-  resolveMemoryDreamingPluginConfig,
-} from "../memory-host-sdk/dreaming.js";
-import {
-  auditDreamingArtifacts,
-  auditShortTermPromotionArtifacts,
-  repairDreamingArtifacts,
-  repairShortTermPromotionArtifacts,
-  type ShortTermAuditSummary,
-} from "../plugin-sdk/memory-core-bundled-runtime.js";
-import {
-  getActiveMemorySearchManagerCore,
-  resolveActiveMemoryBackendConfig,
-} from "../plugins/memory-runtime.js";
-import {
-  formatMemoryDoctorAgentMessage,
-  resolveMemoryDoctorAgentScopes,
-} from "./doctor-memory-scope.js";
+import { resolveActiveMemoryBackendConfig } from "../plugins/memory-runtime.js";
+import { resolveMemoryDoctorAgentScopes } from "./doctor-memory-scope.js";
 import type { DoctorPrompter } from "./doctor-prompter.js";
+import { retiredMemoryOwner } from "./doctor-retired-memory.js";
 import { maybeRepairWorkspaceMemoryHealth } from "./doctor-workspace.js";
 
-async function resolveRuntimeMemoryWorkspaceDir(
-  cfg: OpenClawConfig,
-  agentId: string,
-): Promise<string | undefined> {
-  const result = await getActiveMemorySearchManagerCore({
-    cfg,
-    agentId,
-    purpose: "status",
+const exportDir = "memory/dreaming/exported";
+
+async function retireReports(workspaceDir: string, prompter: DoctorPrompter) {
+  const review = retiredMemoryOwner(process.env)?.reports(workspaceDir);
+  if (!review) {
+    return;
+  }
+  const pending = await review.pending();
+  if (!pending.size) {
+    return;
+  }
+  const files = await root(workspaceDir, {
+    hardlinks: "reject",
+    symlinks: "reject",
+    mutationSymlinks: "reject",
   });
-  const manager = result.manager;
-  if (!manager) {
-    return undefined;
-  }
-  try {
-    return manager.status().workspaceDir?.trim();
-  } finally {
-    await manager.close?.().catch(() => undefined);
-  }
-}
-
-function buildMemoryArtifactIssueNote(
-  issues: ReadonlyArray<Pick<ShortTermAuditSummary["issues"][number], "message" | "fixable">>,
-  heading: string,
-  location: string,
-): string | null {
-  if (issues.length === 0) {
-    return null;
-  }
-  return [
-    heading,
-    ...issues.map((issue) => `- ${issue.message}`),
-    location,
-    issues.some((issue) => issue.fixable)
-      ? `Fix: ${formatCliCommand("openclaw doctor --fix")} or ${formatCliCommand("openclaw memory status --fix")}`
-      : `Verify: ${formatCliCommand("openclaw memory status --deep")}`,
-  ].join("\n");
-}
-
-async function runMemoryRecallHealth(
-  cfg: OpenClawConfig,
-  prompter?: DoctorPrompter,
-): Promise<void> {
-  const scopes = resolveMemoryDoctorAgentScopes(cfg);
-  const labelAgents = scopes.length > 1;
-  const dreaming = prompter
-    ? undefined
-    : resolveMemoryDreamingConfig({ cfg, pluginConfig: resolveMemoryDreamingPluginConfig(cfg) });
-  for (const scope of scopes) {
-    const agentMessage = (message: string) =>
-      formatMemoryDoctorAgentMessage(scope.agentId, labelAgents, message);
-    const report = (message: string) => note(agentMessage(message), "Memory search");
-    const backend = resolveActiveMemoryBackendConfig({ cfg, agentId: scope.agentId });
-    if (backend?.backend === "provider-runtime") {
-      report(`Not applicable: ${backend.providerId} uses the provider runtime; see its health.`);
-      continue;
-    }
-    if (prompter) {
-      await maybeRepairWorkspaceMemoryHealth({
-        prompter,
-        scope: {
-          agentId: scope.agentId,
-          workspaceDir: scope.workspaceDir,
-          labelAgent: labelAgents,
-        },
-      });
-    }
-    try {
-      const workspaceDir = await resolveRuntimeMemoryWorkspaceDir(cfg, scope.agentId);
-      if (!workspaceDir) {
-        continue;
-      }
-      if (!prompter) {
-        const audit = await auditShortTermPromotionArtifacts({ workspaceDir });
-        const message = buildMemoryArtifactIssueNote(
-          audit.issues,
-          "Memory recall artifacts need attention:",
-          `Recall store: ${audit.storePath}`,
-        );
-        if (message) {
-          report(message);
-        }
-        const dreamingAudit = await auditDreamingArtifacts({ workspaceDir });
-        const dreamingMessage = buildMemoryArtifactIssueNote(
-          dreamingAudit.issues,
-          "Dreaming artifacts need attention:",
-          `Dream corpus: ${dreamingAudit.sessionCorpusDir}`,
-        );
-        if (dreamingMessage) {
-          report(dreamingMessage);
-        }
-        continue;
-      }
-      for (const kind of ["recall", "dreaming"] as const) {
-        const audit = await (
-          kind === "recall" ? auditShortTermPromotionArtifacts : auditDreamingArtifacts
-        )({ workspaceDir });
-        if (!audit.issues.some((issue) => issue.fixable)) {
-          continue;
-        }
-        const approved = await prompter.confirmRuntimeRepair({
-          message: agentMessage(
-            kind === "recall"
-              ? "Remove dangling memory recalls, normalize recall artifacts, and remove stale promotion locks?"
-              : "Archive contaminated dreaming artifacts and reset derived dream corpus state?",
-          ),
-          initialValue: true,
-        });
-        if (!approved) {
-          continue;
-        }
-        let lines: Array<string | null>;
-        if (kind === "recall") {
-          const repair = await repairShortTermPromotionArtifacts({ workspaceDir });
-          if (!repair.changed) {
-            continue;
-          }
-          const details = [
-            [repair.removedInvalidEntries, "invalid"],
-            [repair.removedDanglingEntries ?? 0, "dangling"],
-            [repair.removedOverflowEntries ?? 0, "overflow"],
-          ] as const;
-          const removed = details
-            .filter(([count]) => count > 0)
-            .map(([count, label]) => `-${count} ${label} entries`)
-            .join(", ");
-          lines = [
-            "Memory recall artifacts repaired:",
-            repair.rewroteStore ? `- rewrote recall store${removed ? ` (${removed})` : ""}` : null,
-            repair.removedStaleLock ? "- removed stale promotion lock" : null,
-          ];
-        } else {
-          const repair = await repairDreamingArtifacts({ workspaceDir });
-          if (!repair.changed) {
-            continue;
-          }
-          lines = [
-            "Dreaming artifacts repaired:",
-            repair.archivedSessionCorpus ? "- archived session corpus" : null,
-            repair.archivedSessionIngestion ? "- archived session-ingestion state" : null,
-            repair.archivedDreamsDiary ? "- archived dream diary" : null,
-            repair.archiveDir ? `- archive dir: ${repair.archiveDir}` : null,
-            ...repair.warnings.map((warning) => `- warning: ${warning}`),
-          ];
-        }
-        lines.push(`Verify: ${formatCliCommand("openclaw memory status --deep")}`);
-        note(agentMessage(lines.filter(Boolean).join("\n")), "Doctor changes");
-      }
-    } catch (err) {
-      report(
-        `${prompter ? "Memory artifact repair" : "Memory recall audit"} could not be completed: ${formatErrorMessage(err)}`,
-      );
-    } finally {
-      if (dreaming) {
-        report(
-          `Dreaming: ${dreaming.enabled ? "enabled" : "disabled"} (cadence ${dreaming.frequency}).`,
-        );
-      }
+  const reports = new Map<string, string>();
+  for (const [relative, hash] of pending) {
+    if (await review.matches(relative, hash)) {
+      reports.set(relative, hash);
+    } else {
+      await review.settle(relative, hash);
     }
   }
+  if (!reports.size) {
+    return;
+  }
+  const choice = await prompter.selectRuntimeRepair<"keep" | "export" | "discard">(
+    {
+      message: `Dreaming was retired. What should happen to ${reports.size} generated report(s) under ${path.join(workspaceDir, "memory/dreaming")}? Notes, diary, saved memories and transcripts stay in place.`,
+      initialValue: "keep",
+      options: [
+        { value: "keep", label: "Keep in place" },
+        { value: "export", label: `Move to ${exportDir} in this workspace` },
+        { value: "discard", label: "Permanently discard these reports" },
+      ],
+    },
+    undefined,
+  );
+  if (!choice) {
+    return;
+  }
+  if (choice === "keep") {
+    for (const [relative, hash] of reports) {
+      await review.settle(relative, hash);
+    }
+    return;
+  }
+  for (const [relative, hash] of reports) {
+    const file = await files.read(relative);
+    if (
+      createHash("sha256").update(file.buffer).digest("hex") !== hash ||
+      !(await review.matches(relative, hash))
+    ) {
+      throw new Error(`Report changed during review: ${relative}. Run Doctor again.`);
+    }
+    if (choice === "export") {
+      const dest = path.join(exportDir, path.relative("memory/dreaming", relative));
+      await files.mkdir(path.dirname(dest), { private: true });
+      await files.move(relative, dest, { overwrite: false });
+    } else if (choice === "discard") {
+      await files.remove(relative, { recursive: false });
+    }
+    await review.settle(relative, hash);
+  }
 }
 
-export async function noteMemoryRecallHealth(cfg: OpenClawConfig): Promise<void> {
-  return runMemoryRecallHealth(cfg);
-}
-
-export async function maybeRepairMemoryRecallHealth(params: {
+export async function maybeRepairMemoryRecallHealth({
+  cfg,
+  prompter,
+}: {
   cfg: OpenClawConfig;
   prompter: DoctorPrompter;
 }): Promise<void> {
-  return runMemoryRecallHealth(params.cfg, params.prompter);
+  const scopes = resolveMemoryDoctorAgentScopes(cfg);
+  const reviewed = new Set<string>();
+  for (const { agentId, workspaceDir } of scopes) {
+    try {
+      if (resolveActiveMemoryBackendConfig({ cfg, agentId })?.backend !== "provider-runtime") {
+        await maybeRepairWorkspaceMemoryHealth({
+          prompter,
+          scope: { agentId, workspaceDir, labelAgent: scopes.length > 1 },
+        });
+      }
+      if (
+        prompter.repairMode.canPrompt &&
+        !prompter.repairMode.updateInProgress &&
+        !reviewed.has(workspaceDir)
+      ) {
+        reviewed.add(workspaceDir);
+        await retireReports(workspaceDir, prompter);
+      }
+    } catch (error) {
+      note(
+        `Memory repair for ${agentId} could not be completed: ${formatErrorMessage(error)}`,
+        "Memory search",
+      );
+    }
+  }
 }

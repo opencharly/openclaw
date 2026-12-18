@@ -1,8 +1,3 @@
-/**
- * Runtime dependency barrel for subagent spawning. Keeping these imports in a
- * single module lets spawn tests replace runtime seams without loading the
- * entire gateway/channel stack.
- */
 export { getRuntimeConfig } from "../../../config/config.js";
 export { upsertSessionEntryCore } from "../../../config/sessions/session-accessor.js";
 export { forkSessionEntryFromParent } from "../../../auto-reply/reply/session-fork.js";
@@ -22,7 +17,6 @@ export {
   listSessionBindingsBySessionAsync,
 } from "../../../infra/outbound/session-binding-service.js";
 export { resolveGatewaySessionStoreTargetInWorker } from "../../../gateway/session-utils-store-worker.js";
-export { readSessionEntryReadOnlyInWorker } from "../../../config/sessions/session-entry-read-runtime.js";
 export { getGlobalHookRunner } from "../../../plugins/hook-runner-global.js";
 export { prepareModelChoice } from "../../model-runtime-choice.js";
 export { emitSessionLifecycleEvent } from "../../../sessions/session-lifecycle-events.js";

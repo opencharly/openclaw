@@ -1,4 +1,5 @@
-/** Immutable transcript identity issued by the SQLite append transaction. */
+import { isSameOpenClawAgentDatabasePath } from "../../state/openclaw-agent-db.paths.js";
+
 export type TranscriptEntryAnchor = Readonly<{
   agentId: string;
   sessionId: string;
@@ -23,25 +24,51 @@ export function sameTranscriptEntryAnchor(
         "agentId",
         "sessionId",
         "sessionKey",
-        "storePath",
         "generation",
         "entryId",
         "rawSeq",
         "effectiveParentId",
         "activeMessagePosition",
       ] as const
-    ).every((field) => left[field] === right[field])
+    ).every((field) => left[field] === right[field]) &&
+    (left.storePath === right.storePath ||
+      isSameOpenClawAgentDatabasePath(left.storePath, right.storePath))
   );
 }
 
-/** Current user row bound to one recorder-owned logical turn. */
 export type TranscriptTurnAdmission = TranscriptEntryAnchor &
   Readonly<{
     logicalTurnId: string;
     role: "user";
   }>;
 
-/** Exact accepted transcript range, inclusive of admission and terminal. */
+export function snapshotTranscriptEntryAnchor(
+  anchor: TranscriptEntryAnchor,
+): TranscriptEntryAnchor {
+  return {
+    agentId: anchor.agentId,
+    sessionId: anchor.sessionId,
+    sessionKey: anchor.sessionKey,
+    storePath: anchor.storePath,
+    generation: anchor.generation,
+    entryId: anchor.entryId,
+    rawSeq: anchor.rawSeq,
+    effectiveParentId: anchor.effectiveParentId,
+    activeMessagePosition: anchor.activeMessagePosition,
+    ...(Object.hasOwn(anchor, "idempotencyKey") ? { idempotencyKey: anchor.idempotencyKey } : {}),
+  };
+}
+
+export function snapshotTranscriptTurnAdmission(
+  admission: TranscriptTurnAdmission,
+): TranscriptTurnAdmission {
+  return {
+    ...snapshotTranscriptEntryAnchor(admission),
+    logicalTurnId: admission.logicalTurnId,
+    role: admission.role,
+  };
+}
+
 export type TranscriptTurnBoundary = Readonly<{
   admission: TranscriptTurnAdmission;
   terminal: TranscriptEntryAnchor;

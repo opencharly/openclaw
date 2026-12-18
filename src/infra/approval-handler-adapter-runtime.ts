@@ -1,4 +1,4 @@
-// Builds lazy native approval runtime adapters.
+import { warnPluginSdkDeprecation } from "../plugins/sdk-deprecation.js";
 import { createLazyRuntimeModule } from "../shared/lazy-runtime.js";
 import type {
   ChannelApprovalNativeAvailabilityAdapter,
@@ -8,10 +8,9 @@ import type {
 } from "./approval-handler-runtime-types.js";
 import type { ChannelApprovalKind } from "./approval-types.js";
 
-/** Runtime-context capability key used by channels to register native approval resources. */
 export const CHANNEL_APPROVAL_NATIVE_RUNTIME_CONTEXT_CAPABILITY = "approval.native";
 
-/** Creates a lazy approval runtime with synchronous availability callbacks. */
+/** @deprecated Use createLazyChannelApprovalNativeRuntimeAdapterAsync with awaited availability callbacks. Final compatibility day: 2026-12-31. Removal in the first January 2027 stable release. */
 export function createLazyChannelApprovalNativeRuntimeAdapter<
   TPendingPayload = unknown,
   TPreparedTarget = unknown,
@@ -32,7 +31,6 @@ export function createLazyChannelApprovalNativeRuntimeAdapter<
   isConfigured: ChannelApprovalNativeAvailabilityAdapter["isConfigured"];
   shouldHandle: ChannelApprovalNativeAvailabilityAdapter["shouldHandle"];
   eventKinds?: readonly ChannelApprovalKind[];
-  /** Erases payload types only when registering with the non-generic channel capability. */
   capabilityBoundary?: TCapabilityBoundary;
   /** @deprecated Trusted compatibility override; omit to derive ownership from the payload. */
   resolveApprovalKind?: ChannelApprovalNativeRuntimeAdapter["resolveApprovalKind"];
@@ -45,13 +43,17 @@ export function createLazyChannelApprovalNativeRuntimeAdapter<
       TBinding,
       TFinalPayload
     > {
+  warnPluginSdkDeprecation({
+    family: "approval-session-routing",
+    method: "createLazyChannelApprovalNativeRuntimeAdapter",
+    replacement: "createLazyChannelApprovalNativeRuntimeAdapterAsync",
+  });
   return {
     ...createLazyChannelApprovalNativeRuntimeAdapterAsync(params),
     availability: { isConfigured: params.isConfigured, shouldHandle: params.shouldHandle },
   } as never; // SAFETY: the compatibility wrapper retains its synchronous availability contract.
 }
 
-/** Creates an approval runtime adapter that loads heavy channel code only when delivery hooks run. */
 export function createLazyChannelApprovalNativeRuntimeAdapterAsync<
   TPendingPayload = unknown,
   TPreparedTarget = unknown,
@@ -72,7 +74,6 @@ export function createLazyChannelApprovalNativeRuntimeAdapterAsync<
   isConfigured: ChannelApprovalNativeAvailabilityAdapterAsync["isConfigured"];
   shouldHandle: ChannelApprovalNativeAvailabilityAdapterAsync["shouldHandle"];
   eventKinds?: readonly ChannelApprovalKind[];
-  /** Erases payload types only when registering with the non-generic channel capability. */
   capabilityBoundary?: TCapabilityBoundary;
   /** @deprecated Trusted compatibility override; omit to derive ownership from the payload. */
   resolveApprovalKind?: ChannelApprovalNativeRuntimeAdapterAsync["resolveApprovalKind"];
@@ -138,16 +139,12 @@ export function createLazyChannelApprovalNativeRuntimeAdapterAsync<
         (await loadHook((runtime) => runtime.interactions?.cancelDelivered))?.(runtimeParams),
     },
     observe: {
-      // Observe hooks are fire-and-forget at call sites. Reuse the already
-      // loaded runtime instead of introducing unawaited lazy-load promises.
       onDeliveryError: (runtimeParams) => loadedRuntime?.observe?.onDeliveryError?.(runtimeParams),
       onDuplicateSkipped: (runtimeParams) =>
         loadedRuntime?.observe?.onDuplicateSkipped?.(runtimeParams),
       onDelivered: (runtimeParams) => loadedRuntime?.observe?.onDelivered?.(runtimeParams),
       onFinalized: (runtimeParams) => loadedRuntime?.observe?.onFinalized?.(runtimeParams),
     },
-    // `capabilityBoundary` opts into the non-generic registration contract;
-    // otherwise this object preserves every type inferred from `load`.
     // SAFETY: the conditional return type selects exactly those two representations.
   } satisfies ChannelApprovalNativeRuntimeAdapterAsync<
     TPendingPayload,

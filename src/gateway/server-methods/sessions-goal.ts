@@ -1,3 +1,4 @@
+import { isRecord } from "@openclaw/normalization-core";
 import {
   ErrorCodes,
   errorShape,
@@ -6,55 +7,52 @@ import {
   type SessionsGoalClearParams,
   type SessionsGoalUpdateParams,
 } from "../../../packages/gateway-protocol/src/index.js";
+import { createSessionGoalOperationResult } from "../../config/sessions/goals-operation-policy.js";
 import {
   mutateSessionGoal,
   SessionGoalOperationError,
   type SessionGoalOperation,
 } from "../../config/sessions/goals-operations.js";
-import { getSessionActorStorageBinding } from "../../config/sessions/session-actor-storage-binding.js";
 import { captureSessionEntryCurrentCheckAsyncInternal } from "../../config/sessions/session-entry-current-check.js";
-import {
-  captureIncognitoSessionBinding,
-  withIncognitoSessionBinding,
-} from "../../config/sessions/session-incognito-binding.js";
 import {
   captureExternalSessionCommitGuard,
   composeSessionSourceAssertion,
-  prepareSessionSourceAuthority,
-  releaseSessionSourceAuthorities,
   type SessionSourceAssertion,
-  type SessionSourcePredicate,
 } from "../../config/sessions/session-source-authority.js";
 import { isIncognitoSessionKey } from "../../routing/session-key.js";
+import {
+  captureSessionTarget,
+  runSessionMutation,
+} from "../../sessions/session-controller.lifecycle.js";
+import { pendingChatSendDedupeKey } from "../server-shared.js";
 import { resolvePluginSessionOwnershipError } from "../session-plugin-ownership.js";
 import { resolveRequestedSessionAgentId } from "../session-request-agent.js";
 import { resolveSessionMutationAuthorizationAsync } from "../session-sharing-authorization-async.js";
-import {
-  captureIncognitoSessionMutationFacts,
-  captureSessionActorMutationFacts,
-} from "../session-sharing-incognito.js";
+import { captureSessionSharingMemoryFacts } from "../session-sharing-incognito.js";
 import { captureSessionMutationRouting } from "../session-sharing-preparation.js";
-import { prepareSessionSharingSource } from "../session-sharing-source.js";
 import {
   resolveSessionSharingTargetAsync,
-  resolveSessionSharingTarget,
   SessionMutationAuthorizationChangedError,
 } from "../session-sharing.js";
 import { gatewayClientSessionCreator } from "./gateway-client-identity.js";
 import { publishCommittedSessionGoalChange } from "./session-goal-change.js";
-import { fingerprintSessionGoalRequest } from "./session-goal-request.js";
-import type { GatewayRequestHandlerOptions, GatewayRequestHandlers } from "./types.js";
+import type {
+  GatewayRequestHandlerOptions,
+  GatewayRequestHandlers,
+  SessionMutationAuthorization,
+} from "./types.js";
 import { defineValidatedGatewayHandler } from "./validation.js";
 
 async function handleSessionGoalMutation(
   options: GatewayRequestHandlerOptions,
   request: SessionsGoalUpdateParams | (SessionsGoalClearParams & { action: "clear" }),
 ): Promise<void> {
-  const { client, context, respond } = options;
+  const { client, context, respond, sessionMutationAuthorization } = options;
   const method = request.action === "clear" ? "sessions.goal.clear" : "sessions.goal.update";
   let targetRead:
     | Awaited<ReturnType<typeof captureSessionEntryCurrentCheckAsyncInternal>>
     | undefined;
+  let targetReadTransferred = false;
   try {
     const resolvedAuthorization = options.sessionMutationAuthorization
       ? { authorization: options.sessionMutationAuthorization, error: null }
@@ -67,7 +65,7 @@ async function handleSessionGoalMutation(
     using authorization = {
       ...resolvedAuthorization,
       [Symbol.dispose]: () => {
-        if (!options.sessionMutationAuthorization) {
+        if (!sessionMutationAuthorization) {
           resolvedAuthorization.authorization?.release?.();
         }
       },
@@ -99,19 +97,26 @@ async function handleSessionGoalMutation(
       new SessionMutationAuthorizationChangedError(
         errorShape(ErrorCodes.INVALID_REQUEST, "Session changed before its Goal update; retry."),
       );
-    const actorTarget = {
-      agentId: target.agentId,
-      sessionKey: target.storeKey,
-      storePath: target.storePath,
-    };
-    const memory = getSessionActorStorageBinding(actorTarget);
-    const binding = memory ? undefined : captureIncognitoSessionBinding(actorTarget);
-    const actorFacts = memory
-      ? captureSessionActorMutationFacts(memory, target.storeKey, false)
-      : binding && captureIncognitoSessionMutationFacts(binding, target.storeKey, false);
+    const actorFacts = captureSessionSharingMemoryFacts(
+      {
+        agentId: target.agentId,
+        sessionKey: target.storeKey,
+        resolved: target,
+      },
+      () => {
+        if (options.hasCurrentClientAuthority?.() === false) {
+          throw sessionChanged();
+        }
+        options.sessionMutationCommitGuard?.();
+        options.signal?.throwIfAborted();
+      },
+      false,
+    );
     if (!actorFacts && !isIncognitoSessionKey(target.canonicalKey)) {
       targetRead = await captureSessionEntryCurrentCheckAsyncInternal({
-        ...actorTarget,
+        agentId: target.agentId,
+        sessionKey: target.storeKey,
+        storePath: target.storePath,
         fields: ["pluginOwnerId"],
         errorMessage: "Session changed before its Goal update; retry.",
       });
@@ -120,7 +125,6 @@ async function handleSessionGoalMutation(
     const assertTarget = (
       current: Awaited<ReturnType<typeof resolveSessionSharingTargetAsync>>,
     ) => {
-      // Reset can keep the same session ID. Fence the lifecycle and resolved store as well.
       if (
         !current ||
         current.agentId !== target.agentId ||
@@ -133,12 +137,7 @@ async function handleSessionGoalMutation(
       }
       const ownershipError = resolvePluginSessionOwnershipError({
         action: "patch",
-        entry: binding
-          ? {
-              ...current.entry,
-              pluginOwnerId: binding.actor.sessions.readPolicy(current.storeKey)?.pluginOwnerId,
-            }
-          : current.entry,
+        entry: current.entry,
         key: current.canonicalKey,
         pluginOwnerId: client?.internal?.pluginRuntimeOwnerId,
       });
@@ -149,7 +148,7 @@ async function handleSessionGoalMutation(
     const assertCurrent = () => {
       options.sessionMutationCommitGuard?.();
       authorization.authorization?.assertCurrent();
-      if (!memory) {
+      if (!actorFacts) {
         assertRouting(context.getRuntimeConfig());
       }
       targetRead?.source.assertScopeCurrent?.();
@@ -160,14 +159,10 @@ async function handleSessionGoalMutation(
             ? targetRead.entry
               ? { ...target, entry: targetRead.entry }
               : null
-            : resolveSessionSharingTarget({
-                cfg: context.getRuntimeConfig(),
-                sessionKey: request.sessionKey,
-                agentId: requestedAgent.agentId,
-              }),
+            : null,
       );
     };
-    if (!memory) {
+    if (!actorFacts) {
       assertCurrent();
     }
     const source: SessionSourceAssertion = targetRead
@@ -184,120 +179,79 @@ async function handleSessionGoalMutation(
         )
       : Object.assign(assertCurrent, {
           async prepareSessionSource() {
-            if (memory) {
-              return { assertCurrent, checks: [] };
-            }
-            const authority = await prepareSessionSourceAuthority(
-              composeSessionSourceAssertion([
-                captureExternalSessionCommitGuard(options.sessionMutationCommitGuard),
-                captureExternalSessionCommitGuard(authorization.authorization?.assertCurrent),
-              ]),
-            );
-            if (authority.nativeSource) {
-              return authority;
-            }
-            const assertHost = () => {
-              authority.assertCurrent();
-              assertRouting(context.getRuntimeConfig());
-            };
-            let read: Awaited<ReturnType<typeof prepareSessionSharingSource>> | undefined;
-            try {
-              read = await (binding
-                ? withIncognitoSessionBinding(binding, () =>
-                    prepareSessionSharingSource(target, assertHost),
-                  )
-                : prepareSessionSharingSource(target, assertHost));
-              const held = read;
-              const assertPrepared = () => {
-                assertHost();
-                held.assertCurrent();
-                assertTarget(held.target);
-              };
-              assertPrepared();
-              return {
-                assertCurrent: assertPrepared,
-                checks: [
-                  ...authority.checks,
-                  ...(held.actorSource
-                    ? []
-                    : [
-                        {
-                          predicate: {
-                            source: held.source,
-                            sessionKey: target.storeKey,
-                            fields: ["sessionId", "lifecycleRevision", "pluginOwnerId"],
-                            expected: held.target?.entry,
-                          } satisfies SessionSourcePredicate,
-                          refuse(
-                            facts: import("../../config/sessions/session-source-authority.js").SessionSourcePredicateFacts,
-                          ): never {
-                            assertTarget(facts.entry ? { ...target, entry: facts.entry } : null);
-                            throw new Error("Goal target source changed");
-                          },
-                        },
-                      ]),
-                ],
-                release: () => releaseSessionSourceAuthorities([authority, held]),
-              };
-            } catch (error) {
-              await releaseSessionSourceAuthorities(read ? [authority, read] : [authority], [
-                error,
-              ]);
-              throw error;
-            }
+            return { assertCurrent, checks: [] };
           },
         });
-    const identity = {
-      operationId: request.operationId,
-      issuedAtMs: request.issuedAtMs,
-      requestFingerprint: await fingerprintSessionGoalRequest({ method, ...request }),
-      goalId: request.goalId,
+    const identity = { operationId: request.operationId, goalId: request.goalId };
+    const resumeAuthorization: SessionMutationAuthorization = {
+      retainForRun: authorization.authorization?.retainForRun,
+      assertCurrent: source,
+      assertTargetCurrent: source,
+      takeRelease: () => {
+        const releaseSharing =
+          authorization.authorization?.takeRelease?.() ??
+          authorization.authorization?.retain?.() ??
+          authorization.authorization?.release;
+        targetReadTransferred = true;
+        return () => {
+          try {
+            targetRead?.release();
+          } finally {
+            releaseSharing?.();
+          }
+        };
+      },
     };
-    if (!memory) {
-      assertCurrent();
-    }
-    if (request.action === "resume") {
-      const { handleSessionGoalResumeChat } = await import("./chat-send-handler.js");
-      await handleSessionGoalResumeChat(
-        {
-          ...options,
-          sessionMutationAuthorization: {
-            assertCurrent: source,
-            assertTargetCurrent: source,
-          },
-          params: {
-            sessionKey: target.canonicalKey,
-            agentId: target.agentId,
-            sessionId: target.entry.sessionId,
-            message: request.note
-              ? `Continue pursuing the current goal.\nOperator note: ${request.note}`
-              : "Continue pursuing the current goal.",
-            idempotencyKey: request.operationId,
-            deliver: false,
-          },
-        },
-        { ...identity, action: "resume", ...(request.note ? { note: request.note } : {}) },
-      );
-      return;
-    }
     const operation = (
       request.action === "edit"
         ? { ...identity, action: "edit", objective: request.objective }
-        : {
-            ...identity,
-            action: request.action,
-            ...("note" in request && request.note ? { note: request.note } : {}),
-          }
+        : request.action === "replace"
+          ? {
+              ...identity,
+              action: "replace",
+              objective: request.objective,
+              expectedGoalUpdatedAt: request.expectedGoalUpdatedAt,
+            }
+          : {
+              ...identity,
+              action: request.action,
+              ...("note" in request && request.note ? { note: request.note } : {}),
+            }
     ) satisfies SessionGoalOperation;
-    const committed = await mutateSessionGoal({
-      agentId: target.agentId,
-      sessionKey: target.storeKey,
-      storePath: target.storePath,
-      expectedSessionId: target.entry.sessionId,
-      operation,
-      assertCurrent: source,
-    });
-    if (!committed.replayed && committed.sessionEntry) {
+    const resumeReplay =
+      request.action === "resume" &&
+      (context.dedupe.has(`chat:${request.operationId}`) ||
+        context.dedupe.has(pendingChatSendDedupeKey(request.operationId)));
+    const committed = resumeReplay
+      ? {
+          result: createSessionGoalOperationResult(
+            target.entry.sessionId,
+            operation,
+            target.entry.goal,
+          ),
+          sessionEntry: undefined,
+        }
+      : await runSessionMutation({
+          target: captureSessionTarget({
+            storeScope: target.storePath,
+            sessionKey: target.storeKey,
+            agentId: target.agentId,
+            incarnation: target.entry.sessionId,
+          }),
+          requiredSessionId: target.entry.sessionId,
+          policy: "allow-live",
+          assertCurrent: source,
+          run: () =>
+            mutateSessionGoal({
+              agentId: target.agentId,
+              sessionKey: target.storeKey,
+              storePath: target.storePath,
+              expectedSessionId: target.entry.sessionId,
+              operation,
+              assertCurrent: source,
+            }),
+        });
+    if (committed.sessionEntry) {
       await publishCommittedSessionGoalChange(context, {
         sessionKey: target.canonicalKey,
         agentId: target.agentId,
@@ -306,11 +260,44 @@ async function handleSessionGoalMutation(
         summary: `goal ${request.action}`,
       });
     }
-    respond(
-      true,
-      { ...committed.result, ...(committed.replayed ? { replayed: true } : {}) },
-      undefined,
-    );
+    if (request.action !== "resume") {
+      respond(true, committed.result, undefined);
+      return;
+    }
+    const { handleSessionGoalContinuationChat } = await import("./chat-send-handler.js");
+    const message =
+      "Continue pursuing the current goal.\nBefore continuing, call get_goal to read its current objective and constraints.";
+    await handleSessionGoalContinuationChat({
+      ...options,
+      sessionMutationAuthorization: resumeAuthorization,
+      params: {
+        sessionKey: target.canonicalKey,
+        agentId: target.agentId,
+        sessionId: target.entry.sessionId,
+        message: request.note ? `${message}\nOperator note: ${request.note}` : message,
+        idempotencyKey: request.operationId,
+        deliver: false,
+      },
+      respond: (ok, payload, error, meta) => {
+        if (ok) {
+          const runId = isRecord(payload) ? payload.runId : undefined;
+          respond(
+            true,
+            {
+              ...committed.result,
+              status: "started",
+              ...(typeof runId === "string" ? { runId } : {}),
+            },
+            undefined,
+            meta,
+          );
+        } else if (isRecord(error?.details) && error.details.reason === "goal-session-busy") {
+          respond(true, committed.result, undefined, meta);
+        } else {
+          respond(false, payload, error, meta);
+        }
+      },
+    });
   } catch (error) {
     if (error instanceof SessionMutationAuthorizationChangedError) {
       respond(false, undefined, error.error);
@@ -331,7 +318,9 @@ async function handleSessionGoalMutation(
       );
     }
   } finally {
-    targetRead?.release();
+    if (!targetReadTransferred) {
+      targetRead?.release();
+    }
   }
 }
 

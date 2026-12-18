@@ -4,6 +4,7 @@ import type {
   captureAgentHarnessCompletionCustody,
   createAgentHarnessCompletionEventSink,
   deliverAgentHarnessCompletion,
+  registerAgentHarnessCompletion,
 } from "openclaw/plugin-sdk/agent-harness-completion";
 import type {
   AgentHarness,
@@ -18,6 +19,7 @@ import type { CodexNativeSubagentCompletion } from "./native-subagent-notificati
 import type { CodexNativeSubagentAssignmentStore } from "./native-subagent-pending-assignments.js";
 import type {
   CodexNativeSubagentSubmission,
+  CodexNativeSubagentSubmissionAcknowledgement,
   CodexNativeSubagentSubmissionStore,
 } from "./native-subagent-submission.js";
 
@@ -93,6 +95,11 @@ export type NativeModelToolInputRequest = Omit<NativeModelInputRequest, "targetT
 
 export type ParentOwner = {
   requestCustody?: NativeRequestCustody;
+  cancelChildProcesses?: (
+    threadId: string,
+    turnId: string,
+    assertCurrent: () => void,
+  ) => Promise<void>;
   requesterAgentId?: string;
   requesterSessionKey?: string;
   requesterTurnRunId?: string;
@@ -118,7 +125,6 @@ export type ParentOwner = {
   onDirectChildAccepted?: () => void;
 };
 
-/** A native child whose completion still resumes its requester, in the host's pending-child shape. */
 export type NativePendingChild = {
   runId: string;
   childSessionKey: string;
@@ -129,8 +135,11 @@ export type NativePendingChild = {
 
 export type ParentRegistrationHandle = {
   ready: Promise<void>;
+  observeSubmissionAcknowledgement: (
+    receipt: CodexNativeSubagentSubmissionAcknowledgement,
+    assertCurrent: () => void,
+  ) => Promise<void>;
   bindTurn: (turnId: string, mapping?: NativeModelMapping) => void;
-  /** Unsettled children of this requester's parent threads, including earlier turns'. */
   listPendingChildren: () => NativePendingChild[];
   unregister: () => Promise<void>;
 };
@@ -152,10 +161,8 @@ export type NativeChildAdmissionEvidence = DirectSpawnEvidence &
         admittedOwner?: ParentOwner;
         modelSource?: NativeModelSourceCustody;
         modelOwner?: ParentOwner;
-        /** V1 receipts name model work independently of legacy tool association. */
         modelSourceTurnId?: string;
         modelSourceConsumed?: true;
-        /** Unqualified native input cannot borrow a turn from legacy receipt pairing. */
         modelSourceRequiresInference?: true;
         completionCustody?: AgentHarnessCompletionCustody;
       }
@@ -163,26 +170,37 @@ export type NativeChildAdmissionEvidence = DirectSpawnEvidence &
 export type ParentState = {
   parentThreadId: string;
   nativeLoad?: { loaded: boolean };
-  // Retirement sees pending captures, but notifications cannot admit their work.
   preparing?: true;
   pendingRegistrations?: Set<ParentOwner>;
-  // Overlapping runs share this parent; the last owner releases it only after
-  // detached children finish recovery and delivery.
   owners: Map<symbol, ParentOwner>;
   modelSourceReferences?: number;
   modelSourceWaiters?: Set<() => void>;
   completedModelTurnsBeforeBinding?: Set<string>;
-  // turn/started can precede bindTurn; retain receipt ownership until the
-  // foreground run has finalized its reply and releases this registration.
   turnIds: Set<string>;
   deliveryReceipts: CodexNativeSubagentDeliveryReceipts;
   requesterSessionKey?: string;
+  requesterStorePath?: string;
   completionScope?: AgentHarnessCompletionScope;
   historyOwner?: CodexNativeSubagentHistoryOwner;
   agentId?: string;
   submissionStore?: CodexNativeSubagentSubmissionStore;
   assignmentStore?: CodexNativeSubagentAssignmentStore;
 };
+
+export type NativeSubagentsReadRequest = {
+  agentId: string;
+  sessionKey: string;
+  sessionId: string;
+  lifecycleRevision?: string;
+  storePath: string;
+  parentThreadId: string;
+  historyOwner: CodexNativeSubagentHistoryOwner;
+  assertCurrent(): void;
+};
+
+export type NativeSubagentsSnapshot = Awaited<
+  ReturnType<NonNullable<AgentHarness["readNativeSubagents"]>>
+>;
 
 export type NativeExecutionWait = {
   kind: "approval" | "user_input" | "agent_messages" | "children";
@@ -199,6 +217,7 @@ export type NativeTurnObservation = {
 
 export type ChildState = NativeSubagentAssignment & {
   requestCustody?: NativeRequestCustody;
+  cancelProcesses?: ParentOwner["cancelChildProcesses"];
   requesterTurnRunId?: string;
   cancellationRequested?: true;
   terminalHandling?: Promise<void>;
@@ -220,10 +239,7 @@ export type ChildState = NativeSubagentAssignment & {
   fallbackCompletion?: RecoveredCompletion;
   pendingCompletion?: RecoveredCompletion;
   subscriptionClosed?: true;
-  nativeCompletionDelivered: boolean;
-  completionDeliveryAttempt: number;
-  completionDeliveryTimer?: ReturnType<typeof setTimeout>;
-  deliveryOwnerKey?: string;
+  completionDelivery?: ReturnType<typeof registerAgentHarnessCompletion<RecoveredCompletion>>;
   settledWithoutCompletion: boolean;
   releaseDirectChild?: () => void;
   directOwner?: ParentOwner;
@@ -239,7 +255,7 @@ export type KnownChild = {
   deliveryReceipts: CodexNativeSubagentDeliveryReceipts;
   assignment: NativeSubagentAssignment & { terminal: boolean; unanchored?: true };
   turnId?: string;
-  observedTurns: Map<string, { awaitingInteraction?: true }>;
+  observedTurns: Map<string, { awaitingInteraction?: true; state?: NativeTurnState }>;
   pendingTurns: Array<
     NativeTurnObservation & {
       admittedOwner?: ParentOwner;
@@ -269,6 +285,7 @@ export type ThreadRecovery = {
 
 export type NativeDescendantCancellation = Parameters<DescendantCancellation>[0] & {
   parentThreadId: string;
+  assertBindingCurrent?: () => void;
 };
 
 export type MonitorOptions = {
@@ -279,9 +296,6 @@ export type MonitorOptions = {
     timeoutMs: number,
   ) => Promise<boolean>;
   interruptModelExecution?: (threadId: string, turnId: string) => void;
-  recoveryPollDelaysMs?: readonly number[];
-  completionDeliveryRetryDelaysMs?: readonly number[];
-  completionDeliveryMaxRetries?: number;
   retainClient?: () => (() => void) | undefined;
   retainParentThread?: (threadId: string) => (() => void) | undefined;
   hasObservationBacking?: (parentThreadId: string, childThreadId: string) => boolean;

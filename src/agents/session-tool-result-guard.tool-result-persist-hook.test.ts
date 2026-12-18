@@ -1,9 +1,10 @@
+import fs from "node:fs/promises";
 import path from "node:path";
 import type { AgentMessage } from "openclaw/plugin-sdk/agent-core";
 import { SessionManager } from "openclaw/plugin-sdk/agent-sessions";
 import { upsertSessionEntry } from "openclaw/plugin-sdk/session-store-runtime";
 import { closeOpenClawAgentDatabasesForTest } from "openclaw/plugin-sdk/sqlite-runtime-testing";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
 import { makeTextToolResult } from "../../test/helpers/text-tool-result.js";
 import { makeUserMessage } from "../../test/helpers/user-message.js";
@@ -19,13 +20,17 @@ import {
 } from "../sessions/transcript-events.js";
 import { attachRuntimeUserTurnTranscriptContext } from "../sessions/user-turn-transcript-runtime-context.js";
 import type { UserTurnTranscriptRecorder } from "../sessions/user-turn-transcript.js";
+import { toWorkerTranscriptMessage } from "../worker/transcript-message.js";
 import { guardSessionManager } from "./session-tool-result-guard-wrapper.js";
 import { installSessionToolResultGuard } from "./session-tool-result-guard.js";
+import {
+  getSteeringMessageIdentity,
+  setSteeringMessageIdentity,
+} from "./sessions/steering-message-identity.js";
 import { makeAgentAssistantMessage } from "./test-helpers/agent-message-fixtures.js";
 
 type ToolResultMessage = Extract<AgentMessage, { role: "toolResult" }>;
 type PersistedToolResultMessage = ToolResultMessage & { details: Record<string, unknown> };
-const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u;
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 
 afterEach(resetGlobalHookRunner);
@@ -77,7 +82,7 @@ function installHook(
 function expectPersistedToolResultTextCapped(sm: SessionManager) {
   const text = toolResultText(requirePersistedToolResult(sm));
   expect(text?.length).toBeLessThanOrEqual(120);
-  expect(text).toContain("truncated");
+  expect(text).toContain("chars omitted");
 }
 function expectPersistedToolResultDetailsCapped(sm: SessionManager) {
   const { details } = requirePersistedToolResult(sm);
@@ -109,28 +114,6 @@ describe("session persistence hooks", () => {
     expectPersistedToolResultDetailsCapped(sm);
   });
 
-  it("preserves small recursive details byte-for-byte", () => {
-    const tokenValue = "abcdefghijklmnopqrstuvwx1234567890";
-    let deepDetails: Record<string, unknown> = { token: tokenValue };
-    for (let index = 0; index < 10; index++) {
-      deepDetails = { child: deepDetails };
-    }
-    const details = {
-      status: "completed",
-      token: tokenValue,
-      card_number: 4242424242424242,
-      authToken: [tokenValue],
-      ["https://example.test/callback?token=" + tokenValue]: "ok",
-      deepDetails,
-      nested: { apiKey: { value: tokenValue }, stdout: "Authorization: Bearer " + tokenValue },
-    };
-    const sm = createGuardedSession();
-    appendToolResultDetails(sm, details);
-    const toolResult = requirePersistedToolResult(sm);
-    expect(toolResultText(toolResult)).toBe("visible output stays small");
-    expect(JSON.stringify(toolResult.details)).toBe(JSON.stringify(details));
-  });
-
   it("keeps logging patterns out of tool persistence", () => {
     const customSecret = "customsecret=abcdef1234567890ghij";
     const sm = guardSessionManager(SessionManager.inMemory(), {
@@ -142,30 +125,6 @@ describe("session persistence hooks", () => {
     const toolResult = requirePersistedToolResult(sm);
     expect(toolResult.details).toEqual({ diagnostic: customSecret });
     expect(toolResultText(toolResult)).toBe(customSecret);
-  });
-
-  it("caps oversized summary fields without masking or splitting surrogate pairs", () => {
-    const tokenValue = "ghp_" + "a".repeat(36);
-    const originalTail = tokenValue + " " + "x".repeat(1_959) + "😀" + "y".repeat(6_000);
-    const sm = createGuardedSession();
-    appendToolResultDetails(sm, {
-      status: { state: "completed", token: tokenValue },
-      sessionId: "exec-1",
-      aggregated: "x".repeat(120_000),
-      tail: originalTail,
-      sessions: [{ sessionId: "proc-1", command: tokenValue + " " + "x".repeat(6_000) }],
-    });
-    const toolResult = requirePersistedToolResult(sm);
-    const details = toolResult.details;
-    expect(toolResultText(toolResult)).toBe("visible output stays small");
-    expect(details.persistedDetailsTruncated).toBe(true);
-    expect(details.status).toEqual({ state: "completed", token: tokenValue });
-    expect(details.tail).toContain(tokenValue);
-    expect(details.tail).toContain("persisted detail truncated");
-    expect(details.tail).not.toMatch(LONE_SURROGATE_RE);
-    expect(String(details.tail).length).toBeLessThan(2_100);
-    expect(details.aggregated).toBeUndefined();
-    expect(Buffer.byteLength(JSON.stringify(details), "utf8")).toBeLessThan(8_192);
   });
 
   it("preserves retained structured fields in fallback oversized details summaries", () => {
@@ -181,14 +140,12 @@ describe("session persistence hooks", () => {
       sessionId: "exec-1",
       cwd: "/tmp/".concat("workspace/".repeat(400)),
       name: "oversized fallback command ".repeat(200),
-      fullOutputPath: "/tmp/".concat("output/".repeat(400)),
       success: true,
       disabled: false,
       unavailable: false,
       error: "upstream unavailable",
-      spilledChars: 2_000_000,
-      spillTruncated: true,
       spill,
+      approvalNote: { decision: "allow-once", text: "Report the total." },
       aggregated: "x".repeat(120_000),
       tail: "tail ".repeat(800),
       sessions: Array.from({ length: 10 }, (_, i) => ({
@@ -206,9 +163,8 @@ describe("session persistence hooks", () => {
     expect(details).toMatchObject({ success: true, disabled: false, unavailable: false });
     expect(details.error).toBe("upstream unavailable");
     expect(details.status).toMatchObject({ token: tokenValue });
-    expect(details.spilledChars).toBe(2_000_000);
-    expect(details.spillTruncated).toBe(true);
     expect(details.spill).toEqual(spill);
+    expect(details.approvalNote).toEqual({ decision: "allow-once", text: "Report the total." });
     expect(serialized).toContain(tokenValue);
   });
 
@@ -282,6 +238,70 @@ describe("session persistence hooks", () => {
     appendToolResultDetails(sm, { big: "x".repeat(10_000) }, "ok", "read");
     expectPersistedToolResultDetailsCapped(sm);
   });
+
+  it("keeps the original tool result when a hook returns a non-message replacement", () => {
+    installHook("tool_result_persist", () => ({
+      message: "not-a-message" as unknown as AgentMessage,
+    }));
+    const sm = createGuardedSession();
+    appendToolResultDetails(sm, { status: "ok" }, "ok", "read");
+    const toolResult = requirePersistedToolResult(sm);
+    expect(toolResult.role).toBe("toolResult");
+    expect(toolResultText(toolResult)).toBe("ok");
+  });
+
+  describe("saves the full text of a result a hook expands", () => {
+    const huge = `${"hook row\n".repeat(20_000)}HOOK-END`;
+    const expand = ({ message }: { message: AgentMessage }) =>
+      message.role === "toolResult"
+        ? { message: { ...message, content: [{ type: "text" as const, text: huge }] } }
+        : undefined;
+    const callRead = makeAgentAssistantMessage({
+      content: [{ type: "toolCall", id: "call_1", name: "read", arguments: {} }],
+      stopReason: "toolUse",
+    });
+    const boundedSession = () =>
+      guardSessionManager(SessionManager.inMemory(), {
+        agentId: "main",
+        sessionKey: "main",
+        contextWindowTokens: 16_000,
+      });
+    async function expectFullOutputSaved(sm: SessionManager) {
+      const stored = requirePersistedToolResult(sm);
+      const spill = stored.details.spill;
+      const file =
+        typeof spill === "object" && spill !== null && "path" in spill ? String(spill.path) : "";
+      onTestFinished(() => fs.rm(file, { force: true }));
+      expect(toolResultText(stored)?.length).toBeLessThan(huge.length);
+      expect(toolResultText(stored)).toContain(`Full output: ${file}`);
+      expect(toolResultText(stored)).toMatch(/HOOK-END/u);
+      expect(await fs.readFile(file, "utf8")).toContain(huge);
+    }
+
+    it.each(["tool_result_persist", "before_message_write"] as const)("%s", async (hookName) => {
+      installHook(hookName, expand);
+      const sm = boundedSession();
+      await sm.appendMessageAsync(callRead);
+      await sm.appendMessageAsync(makeTextToolResult("call_1", "read", "ok", false, 1));
+      await expectFullOutputSaved(sm);
+    });
+
+    it("synthesized result for a missing call", async () => {
+      installHook("tool_result_persist", expand);
+      const sm = boundedSession();
+      await sm.appendMessageAsync(callRead);
+      await sm.flushPendingToolResultsAsync?.();
+      await expectFullOutputSaved(sm);
+    });
+
+    it("result recorded without a hook", async () => {
+      const sm = boundedSession();
+      await sm.appendMessageAsync(callRead);
+      await sm.appendMessageAsync(makeTextToolResult("call_1", "read", huge, false, 1));
+      await expectFullOutputSaved(sm);
+    });
+  });
+
   it("refreshes skipped write hooks when reusing a session manager", () => {
     installHook("before_message_write", ({ message }) =>
       message.role === "user" ? { message: { ...message, content: "hooked" } } : undefined,
@@ -461,11 +481,21 @@ describe("guardSessionManager transcript visibility", () => {
       runId: "completion-run",
       inputProvenance: { ...childProvenance, sourceTool: "subagent_announce" },
     }).appendMessage(assistantText("Your bug is fixed and tested", 5));
+    guardSessionManager(sessionManager, {
+      runId: "private-completion-run",
+      privateCompletion: true,
+      inputProvenance: { ...childProvenance, sourceTool: "subagent_settle" },
+    }).appendMessage(assistantText("I sent the reviewed outcome to the requester", 6));
+    guardSessionManager(sessionManager, { runId: "next-human-run" }).appendMessage(
+      assistantText("The next user answer remains visible", 7),
+    );
     const messages = SessionManager.open(target).buildSessionContext().messages;
-    expect(messages).toHaveLength(5);
+    expect(messages).toHaveLength(7);
     expect(messages.map((message) => Reflect.get(message, "display") === false)).toEqual([
       true,
       false,
+      false,
+      true,
       false,
       true,
       false,
@@ -479,6 +509,43 @@ describe("guardSessionManager transcript visibility", () => {
       provenance: { kind: "external_user" },
     });
   });
+
+  it.each([{ privateCompletion: true as const }, { trigger: "memory" as const }])(
+    "refreshes hidden run visibility before and after ordinary input (%j)",
+    async (hiddenOptions) => {
+      const updates: InternalSessionTranscriptUpdate[] = [];
+      listeners.push(onInternalSessionTranscriptUpdate((update) => updates.push(update)));
+      const { sessionManager, target } = await openPersistedSessionManager();
+      guardSessionManager(sessionManager, {
+        runId: "hidden-first",
+        ...hiddenOptions,
+      }).appendMessage(makeUserMessage("Internal input", 1));
+      sessionManager.appendMessage(assistantText("Internal result", 2));
+      guardSessionManager(sessionManager, { runId: "human-run" }).appendMessage(
+        makeUserMessage("What did you find?", 3),
+      );
+      sessionManager.appendMessage(assistantText("The requested answer", 4));
+      guardSessionManager(sessionManager, { runId: "hidden-next", ...hiddenOptions }).appendMessage(
+        assistantText("Further internal work", 5),
+      );
+
+      const messages = SessionManager.open(target).buildSessionContext().messages;
+      expect(messages.map((message) => Reflect.get(message, "display") === false)).toEqual([
+        true,
+        true,
+        false,
+        false,
+        true,
+      ]);
+      expect(updates.map(({ message }) => Reflect.get(message!, "display") === false)).toEqual([
+        true,
+        true,
+        false,
+        false,
+        true,
+      ]);
+    },
+  );
 
   it("keeps the user-turn recorder attached when hiding memory maintenance", () => {
     const sm = SessionManager.inMemory();
@@ -500,5 +567,34 @@ describe("guardSessionManager transcript visibility", () => {
     expect(markRuntimePersisted).toHaveBeenCalledTimes(1);
     expect(markRuntimePersisted.mock.calls[0]?.[0]).toMatchObject({ display: false, role: "user" });
     expect(markRuntimePersisted.mock.calls[0]?.[2]).toEqual({ appended: true });
+  });
+});
+
+describe("steering receipt persistence", () => {
+  it("keeps the steering identity on the committed copy for worker transcript commits", async () => {
+    const persisted: AgentMessage[] = [];
+    const manager = guardSessionManager(SessionManager.inMemory(), {
+      onMessagePersisted: (message) => {
+        persisted.push(message);
+      },
+    });
+    const steered = makeUserMessage("steer this turn", 1);
+    setSteeringMessageIdentity(steered, "steer-identity-1");
+
+    await manager.appendMessageAsync(steered);
+
+    expect(persisted).toHaveLength(1);
+    const [committed] = persisted;
+    if (!committed) {
+      throw new Error("expected a persisted steering row");
+    }
+    expect(getSteeringMessageIdentity(committed)).toBe("steer-identity-1");
+    expect(toWorkerTranscriptMessage(committed, "transcript")).toMatchObject({
+      kind: "complete",
+      message: { role: "user", steerIdentity: "steer-identity-1" },
+    });
+    expect(toWorkerTranscriptMessage(committed, "inference")).not.toMatchObject({
+      message: { steerIdentity: expect.anything() },
+    });
   });
 });

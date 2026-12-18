@@ -35,7 +35,7 @@ afterEach(() => vi.restoreAllMocks());
 const prompt = "saved prompt not needed for search or previews ".repeat(2048);
 const owner = { type: "human", source: "profile", id: "owner@example.com" } as const;
 
-async function seedMetadataReads(prepareProjection = false) {
+async function seedMetadataReads(prepareProjection: boolean) {
   const stateDir = process.env.OPENCLAW_STATE_DIR;
   if (!stateDir) {
     throw new Error("OPENCLAW_STATE_DIR is required");
@@ -84,7 +84,6 @@ async function seedMetadataReads(prepareProjection = false) {
     });
     await seedLinearSessionTranscript({ ...scope, sessionId, contents: [content] });
   }
-  // Cold reads must start after the seed workers release the same physical stores.
   await closeOpenClawAgentDatabasesAsync(stateDir);
   closeOpenClawAgentDatabasesForTest(stateDir);
   const context = { ...requestContext(cfg), getRuntimeConfig: () => cfg };
@@ -122,7 +121,7 @@ test.each([
 ] as const)(
   "$method ($scope) retains visible results without decoding saved prompts",
   async ({ method, sessionKeys }) => {
-    await withOpenClawTestState({ scenario: "minimal" }, async () => {
+    await withOpenClawTestState({ scenario: "minimal", prepareProfileCatalog: true }, async () => {
       const { opts, storePath } = await seedMetadataReads(method === "sessions.preview");
       const parse = JSON.parse;
       let decodedPromptBytes = 0;
@@ -252,7 +251,7 @@ test.each([
     restrict: "config",
   },
 ] as const)("sessions.preview rechecks $change before publishing the batch", async (scenario) => {
-  await withOpenClawTestState({ scenario: "minimal" }, async () => {
+  await withOpenClawTestState({ scenario: "minimal", prepareProfileCatalog: true }, async () => {
     const { opts, storePath, viewerId, restrictRuntimeConfig } = await seedMetadataReads(true);
     const firstRead = createDeferred();
     const read = transcriptPreview.readSessionPreviewItemsFromTranscriptAsync;

@@ -1,12 +1,13 @@
-import type { DatabaseSync } from "node:sqlite";
 import type { Selectable } from "kysely";
 import {
   executeSqliteQuerySync,
   executeSqliteQueryTakeFirstSync,
   getNodeSqliteKysely,
 } from "../infra/kysely-sync.js";
+import { isPostgresSqlConnection, type EngineConnection } from "../infra/sql-connection.js";
 import { createSqliteSchemaEnsurer } from "../infra/sqlite-schema-ensure.js";
 import { requestSqliteWorkerOperationAdmission } from "../infra/sqlite-worker-operation-admission.js";
+import { ensureStatePostgresFragment } from "../state/openclaw-state-db-engine.js";
 import type { DB as OpenClawStateDatabase } from "../state/openclaw-state-db.generated.js";
 import {
   runOpenClawStateWriteTransaction,
@@ -31,7 +32,7 @@ type TurnRow = Selectable<TurnDatabase["node_worker_turns"]>;
 const TERMINAL_RECEIPT_RETENTION_MS = 24 * 60 * 60 * 1_000;
 const TERMINAL_PRUNE_BATCH_LIMIT = 256;
 
-function query(database: DatabaseSync) {
+function query(database: EngineConnection) {
   return getNodeSqliteKysely<TurnDatabase>(database);
 }
 
@@ -47,14 +48,17 @@ const turnSchema = createSqliteSchemaEnsurer(
   },
 );
 
-function readRow(database: DatabaseSync, turnId: string): TurnRow | undefined {
+function readRow(database: EngineConnection, turnId: string): TurnRow | undefined {
   return executeSqliteQueryTakeFirstSync(
     database,
     query(database).selectFrom("node_worker_turns").selectAll().where("turn_id", "=", turnId),
   );
 }
 
-function readReceipt(database: DatabaseSync, turnId: string): NodeWorkerTurnReceipt | undefined {
+function readReceipt(
+  database: EngineConnection,
+  turnId: string,
+): NodeWorkerTurnReceipt | undefined {
   let turn = readRow(database, turnId);
   if (!turn) {
     return undefined;
@@ -64,14 +68,11 @@ function readReceipt(database: DatabaseSync, turnId: string): NodeWorkerTurnRece
     throw new Error(`node worker turn ${turnId} has no physical owner`);
   }
   if (turn.state === "running" && owner.state !== "pending" && owner.state !== "running") {
-    // A predecessor can finish the physical journal without knowing about turn receipts.
-    settleNodeWorkerActiveTurns(database, owner);
-    turn = readRow(database, turnId)!;
+    turn = settleNodeWorkerActiveTurns(database, owner, undefined, true)!;
   }
   return turnReceiptFromRow(turn, owner);
 }
 
-// Turn writes and pruning leave the physical owner unchanged in this transaction.
 function turnReceiptFromRow(turn: TurnRow, owner: NodeWorkerLaunchReceipt): NodeWorkerTurnReceipt {
   const state = turn.state === "running" && owner.state === "pending" ? "pending" : turn.state;
   if (state !== "pending" && state !== "running" && !isNodeWorkerTerminalState(state)) {
@@ -105,8 +106,7 @@ function matchesProcess(
   );
 }
 
-function pruneTerminal(database: DatabaseSync, nowMs: number, excludeTurnId: string): void {
-  // A warm worker may live indefinitely; its finished turns must not accumulate with it.
+function pruneTerminal(database: EngineConnection, nowMs: number, excludeTurnId: string): void {
   executeSqliteQuerySync(
     database,
     query(database)
@@ -126,7 +126,6 @@ function pruneTerminal(database: DatabaseSync, nowMs: number, excludeTurnId: str
   );
 }
 
-/** Immutable turn outcomes attached to a separately supervised physical worker. */
 export class NodeWorkerTurnKernel {
   constructor(
     private readonly databaseOptions: OpenClawStateDatabaseOptions & {
@@ -134,14 +133,18 @@ export class NodeWorkerTurnKernel {
     },
   ) {}
 
-  private write<T>(operationLabel: string, operation: (database: DatabaseSync) => T): T {
+  private write<T>(operationLabel: string, operation: (database: EngineConnection) => T): T {
     return runOpenClawStateWriteTransaction(
       ({ db }) => {
         requestSqliteWorkerOperationAdmission({
           stage: "transaction",
           facts: { kind: "node-worker-journal" },
         });
-        turnSchema(db);
+        if (isPostgresSqlConnection(db)) {
+          ensureStatePostgresFragment(db, "node_worker_turns");
+        } else {
+          turnSchema(db);
+        }
         return operation(db);
       },
       this.databaseOptions,
